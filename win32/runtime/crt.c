@@ -52,15 +52,23 @@ CSHIM(crt__set_new_mode) { return 0; }
 CSHIM(crt__configthreadlocale) { return 1; }
 CSHIM(crt___setusermatherr) { return 0; }
 CSHIM(crt__controlfp_s) {
-    // (unsigned *current, unsigned new, unsigned mask): the game only sets precision/rounding; report the default
-    uint32_t cur = 0x0009001Fu;
+    // (unsigned *current, unsigned new, unsigned mask): precision and rounding reach the x87/SSE control words;
+    // the reported word is the default with the current precision and rounding
     uint32_t nw = ARG(1), mask = ARG(2);
+    if (mask & 0x30000u) {   // _MCW_PC: _PC_24 0x20000 -> x87 PC 00, _PC_53 0x10000 -> 10, _PC_64 0 -> 11
+        uint32_t pc = nw & 0x30000u, x = pc == 0x20000u ? 0u : pc == 0x10000u ? 2u : 3u;
+        c->fcw = (uint16_t)((c->fcw & ~0x300u) | (x << 8));
+        { static int n; if (n++ < 8) rt_log("[crt] _controlfp_s precision %s (fcw %04x)", x == 0 ? "24-bit" : x == 2 ? "53-bit" : "64-bit", c->fcw); }
+    }
     if (mask & 0x300) {   // _MCW_RC: rounding -> x87 and SSE control
         uint32_t rc = (nw >> 8) & 3;   // _RC_NEAR 0, _RC_DOWN 0x100, _RC_UP 0x200, _RC_CHOP 0x300
         c->fcw = (uint16_t)((c->fcw & ~0xC00u) | (rc << 10));
         c->mxcsr = (c->mxcsr & ~0x6000u) | (rc << 13);
     }
-    if (ARG(0)) wr32(ARG(0), cur);
+    if (ARG(0)) {
+        uint32_t pcx = (c->fcw >> 8) & 3, rcx = (c->fcw >> 10) & 3;
+        wr32(ARG(0), 0x0008001Fu | (pcx == 0 ? 0x20000u : pcx == 2 ? 0x10000u : 0u) | (rcx << 8));
+    }
     return 0;
 }
 CSHIM(crt__seh_filter_exe) { return 0; }

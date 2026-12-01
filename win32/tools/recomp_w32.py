@@ -53,6 +53,7 @@ MASK = {1: "0xFFu", 2: "0xFFFFu", 4: "0xFFFFFFFFu", 8: "0xFFFFFFFFFFFFFFFFull"}
 BITS = {1: 8, 2: 16, 4: 32, 8: 64}
 RD = {1: "rd8", 2: "rd16", 4: "rd32", 8: "rd64"}
 WR = {1: "wr8", 2: "wr16", 4: "wr32", 8: "wr64"}
+SREG = {"fs": "0x3b", "gs": "0x2b", "es": "0x23", "cs": "0x1b", "ss": "0x23", "ds": "0x23"}
 
 CC = {
     "o": "of", "no": "!of", "b": "cf", "c": "cf", "nae": "cf", "ae": "!cf", "nb": "!cf", "nc": "!cf",
@@ -430,6 +431,19 @@ class FuncGen:
             return
         if m == "cld": e("df = 0;"); return
         if m == "std": e("df = 1;"); return
+        if m == "out": return  # I/O output: no-op
+        if m == "in":
+            e("C.eax = (C.eax & ~0xFFu); return;" if ops[0].size == 1 else "C.eax = 0; return;"); return
+        if m == "salc": e("C.eax = (C.eax & ~0xFFu) | (cf ? 0xFFu : 0); return;"); return
+        if m == "aad": e("{ uint32_t a_ = C.eax & 0xFFu, b_ = (C.eax >> 8) & 0xFFu; C.eax = (C.eax & ~0xFFu) | ((a_ + b_ * 10) & 0xFFu); } return;"); return
+        if m in ("lds", "les", "lfs", "lgs", "lss"):
+            e(self.wr(ops[0], self.rd(ops[1], 4))); return  # far pointer load: take 32-bit offset, ignore segment
+        if m == "iretd": return  # privileged interrupt return: treat as ret
+        if m == "retf": e("C.esp += 8; return;"); return  # far return: pop ip + cs
+        if m == "fnsave":
+            a = self.ea(ops[0])
+            e("{ uint32_t a_ = %s; for (int k = 0; k < 108; k++) wr8((uint32_t)(a_ + k), 0); } return;" % a); return
+        if m == "frstor": return  # x87 state is maintained by the recomp; restore is a no-op
         if m in ("int3", "ud2", "hlt"):
             e('bad_insn(c, 0x%xu, "%s"); return;' % (i.address, m)); return
         if m == "int":
@@ -437,7 +451,12 @@ class FuncGen:
         if m == "mov":
             d, s = ops
             for o in (d, s):
-                if o.type == X.X86_OP_REG and self.rn(o.reg) not in REG: raise Unsupported("mov special " + self.rn(o.reg))
+                if o.type == X.X86_OP_REG and self.rn(o.reg) not in REG and self.rn(o.reg) not in SREG:
+                    raise Unsupported("mov special " + self.rn(o.reg))
+            if s.type == X.X86_OP_REG and self.rn(s.reg) in SREG:
+                e(self.wr(d, SREG[self.rn(s.reg)])); return
+            if d.type == X.X86_OP_REG and self.rn(d.reg) in SREG:
+                return  # mov sreg, r/m16: privileged/deprecated, ignore
             e(self.wr(d, self.rd(s, d.size))); return
         if m == "lea":
             d, s = ops
@@ -481,9 +500,11 @@ class FuncGen:
         if m == "leave":
             e("C.esp = C.ebp; C.ebp = POP(c);"); return
         if m == "enter":
-            n, lvl = ops[0].imm, ops[1].imm
-            if lvl: raise Unsupported("enter level")
-            e("PUSH(c, C.ebp); C.ebp = C.esp; C.esp -= %du;" % n); return
+            n, lvl = ops[0].imm, ops[1].imm & 0x1f
+            e("PUSH(c, C.ebp); { uint32_t ft_ = C.esp;")
+            for _ in range(lvl):
+                e(" C.ebp -= 4; PUSH(c, rd32(C.ebp));")
+            e(" C.ebp = ft_; C.esp -= %du; } return;" % n); return
         if m == "ret":
             n = ops[0].imm if ops else 0
             e("C.esp += %d; return;" % (4 + n)); return
@@ -920,6 +941,8 @@ class FuncGen:
             return True
         if m in ("movdq2q",): e("%s = %s.q[0];" % (mm(d), self.xmm(ops[1]))); return True
         if m in ("movq2dq",): e("{ XMM x = {0}; x.q[0] = %s; %s = x; }" % (mm(ops[1]), self.xmm(d))); return True
+        if m == "pextrw" and len(ops) == 3 and self.ismm(ops[1]):
+            e(self.wr(d, "(uint32_t)((MM64){.q = {C.mm[%d]}}.w[%d])" % (int(self.rn(ops[1].reg)[2]), ops[2].imm & 3), 4)); return True
         if not self.ismm(d): raise Unsupported("mmx dest " + m)
         D = mm(d)
         src = rd64(ops[1]) if len(ops) > 1 else None
@@ -957,12 +980,21 @@ class FuncGen:
             e("{ MM64 s_ = {.q = {%s}}, d_ = {.q = {%s}}, r_; for (int k = 0; k < 2; k++) r_.i[k] = (int32_t)((uint32_t)(d_.h[2*k] * s_.h[2*k]) + (uint32_t)(d_.h[2*k+1] * s_.h[2*k+1])); %s = r_.q[0]; }" % (src, D, D)); return True
         if m == "pshufw" and imm is not None:
             e("{ MM64 s_ = {.q = {%s}}, r_; for (int k = 0; k < 4; k++) r_.w[k] = s_.w[(%d >> (2 * k)) & 3]; %s = r_.q[0]; }" % (src, imm, D)); return True
+        if m in ("cvtps2pi", "cvttps2pi") and len(ops) > 1 and (self.isx(ops[1]) or ops[1].type == X.X86_OP_MEM):
+            rnd = "sse_round(c, " if m == "cvtps2pi" else ""
+            rndc = ")" if m == "cvtps2pi" else ""
+            e("{ union { uint64_t q; float f[2]; } s_ = {.q = %s}; MM64 r_; r_.i[0] = cvt_i32(%ss_.f[0]%s); r_.i[1] = cvt_i32(%ss_.f[1]%s); %s = r_.q[0]; }" % (rd64(ops[1]), rnd, rndc, rnd, rndc, D)); return True
+        if m == "pinsrw" and len(ops) > 1 and imm is not None:
+            v = "(uint16_t)%s" % self.rd(ops[1], 2) if ops[1].type == X.X86_OP_MEM else "(uint16_t)(%s)" % self.rd(ops[1])
+            e("{ MM64 d_ = {.q = {%s}}; d_.w[%d] = %s; %s = d_.q[0]; }" % (D, imm & 3, v, D)); return True
         raise Unsupported("mmx " + m)
 
     def vec(self, i, m, ops):
         if not ops or not self.isx(ops[0]):
             if m == "pextrw" and len(ops) == 3 and self.isx(ops[1]):
                 self.e(self.wr(ops[0], "(uint32_t)%s.w[%d]" % (self.xmm(ops[1]), ops[2].imm & 7), 4)); return True
+            if m == "pextrw" and len(ops) == 3 and self.ismm(ops[1]):
+                self.e(self.wr(ops[0], "(uint32_t)((MM64){.q = {C.mm[%d]}}.w[%d])" % (int(self.rn(ops[1].reg)[2]), ops[2].imm & 3), 4)); return True
             if m in ("pextrd", "pextrb", "extractps") and len(ops) == 3 and self.isx(ops[1]):
                 f, n = {"pextrd": ("u", 4), "extractps": ("u", 4), "pextrb": ("b", 16)}[m]
                 self.e(self.wr(ops[0], "%s.%s[%d]" % (self.xmm(ops[1]), f, ops[2].imm % n))); return True
@@ -1074,7 +1106,7 @@ class FuncGen:
             e("{ MM64 s_ = {.q = {%s}}; %s.f[0] = (float)s_.i[0]; %s.f[1] = (float)s_.i[1]; }" % ("C.mm[%d]" % int(self.rn(ops[1].reg)[2]) if self.ismm(ops[1]) else self.rd(ops[1], 8), D, D)); return True
         return False
 
-    # -- x87 (status word in C.fsw for fnstsw; double precision) --
+    # -- x87 (status word in C.fsw for fnstsw; double precision, arithmetic rounded per fcw precision control: FPR) --
     def x87(self, i, m, ops):
         e = self.e
         if not m.startswith("f"): return False
@@ -1118,20 +1150,20 @@ class FuncGen:
             if ops and ops[0].type == X.X86_OP_MEM:
                 o = ops[0]
                 b = "(double)(%s)%s" % (S[o.size], self.rd(o)) if isint else fmem(o)
-                e("{ double a = ST(0), b = %s; ST(0) = %s; }" % (b, ar[op])); return True
+                e("{ double a = ST(0), b = %s; ST(0) = FPR(%s); }" % (b, ar[op])); return True
             if len(ops) == 2:
                 d, s_ = st(ops[0]), st(ops[1])
-                e("{ double a = %s, b = %s; %s = %s;%s }" % (d, s_, d, ar[op], " FPOP(c);" if pop else "")); return True
+                e("{ double a = %s, b = %s; %s = FPR(%s);%s }" % (d, s_, d, ar[op], " FPOP(c);" if pop else "")); return True
             if len(ops) == 1:
                 # capstone prints both register forms with one operand: the popping ones (DE: faddp st(i)) are
                 # st(i) = st(i) op st(0), pop; the plain ones (D8: fadd st(i)) are st(0) = st(0) op st(i)
                 d = st(ops[0])
-                if pop: e("{ double a = %s, b = ST(0); %s = %s; FPOP(c); }" % (d, d, ar[op]))
-                else: e("{ double a = ST(0), b = %s; ST(0) = %s; }" % (d, ar[op]))
+                if pop: e("{ double a = %s, b = ST(0); %s = FPR(%s); FPOP(c); }" % (d, d, ar[op]))
+                else: e("{ double a = ST(0), b = %s; ST(0) = FPR(%s); }" % (d, ar[op]))
                 return True
             if not ops and pop:
-                e("{ double a = ST(1), b = ST(0); ST(1) = %s; FPOP(c); }" % ar[op]); return True
-        un = {"fchs": "-ST(0)", "fabs": "fabs(ST(0))", "fsqrt": "sqrt(ST(0))", "fsin": "sin(ST(0))", "fcos": "cos(ST(0))",
+                e("{ double a = ST(1), b = ST(0); ST(1) = FPR(%s); FPOP(c); }" % ar[op]); return True
+        un = {"fchs": "-ST(0)", "fabs": "fabs(ST(0))", "fsqrt": "FPR(sqrt(ST(0)))", "fsin": "sin(ST(0))", "fcos": "cos(ST(0))",
               "frndint": "fpu_round(c, ST(0))", "f2xm1": "exp2(ST(0)) - 1.0"}
         if m in un: e("ST(0) = %s;" % un[m]); return True
         if m == "fxch":   # capstone may list the implicit st(0) first: the register exchanged is the last operand
@@ -1220,7 +1252,7 @@ class Translator:
                 except (KeyError, StopIteration): pass
             # packed CRT code (no padding): right after a ret / ret imm16 / jmp rel32. Weaker evidence: such a start
             # gets a function but never ends another function's body (it might be mid-instruction there)
-            if weak_ok and (p == 0xC3 or byte_at(a - 3) == 0xC2 or byte_at(a - 5) == 0xE9 or ends_flow(a)):
+            if weak_ok and (p == 0xC3 or p == 0xCC or p == 0x90 or byte_at(a - 3) == 0xC2 or byte_at(a - 5) == 0xE9 or ends_flow(a)):
                 weak.add(a); return True
             return False
         starts = {pe.entry}
@@ -1358,6 +1390,14 @@ def main():
             line = line.split("#")[0].split()
             if line: NATIVE[int(line[0], 16)] = line[1]
     TR = Translator(path)
+    if opt("--starts"):
+        extra = set()
+        for line in open(opt("--starts")):
+            line = line.split("#")[0].strip()
+            if line: extra.add(int(line, 16))
+        if extra:
+            TR.funcs = sorted(set(TR.funcs) | extra)
+            TR.strong |= extra
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)
     order = TR.funcs_list if not only else only

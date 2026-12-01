@@ -52,6 +52,9 @@ typedef struct CPU {
 
 typedef void (*gfn)(CPU *);
 #define C (*c)
+// x87 precision control (fcw bits 8-9): results of arithmetic are rounded to the precision the game set, as the FPU
+// does (00 single, 10 double, 11 extended; extended runs as double here). Direct3D 9 sets single precision.
+#define FPR(v) ((C.fcw & 0x0300u) ? (double)(v) : (double)(float)(v))
 
 // ---- memory ----
 // x86 is TSO; with RT_TSO (default) aligned guest loads are acquire and stores release (see runtime/cpu.h).

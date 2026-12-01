@@ -13,7 +13,7 @@
 enum {                            // constant buffers: buffer(SM3_BUFFER_BASE + k)
     SM3_CBV_FLOAT,                // float4 c[256] (vertex) / c[224] (pixel)
     SM3_CBV_INT,                  // int4 i[16]
-    SM3_CBV_BOOL,                 // uint b (bit per register)
+    SM3_CBV_BOOL,                 // uint b[16]: one uint per boolean register (0 or 1)
     SM3_CBV_ALPHA_TEST,           // Sm3AlphaTest
     SM3_CBV_FOG,
     SM3_CBV_CLIP_PLANES,          // Sm3ClipPlanes

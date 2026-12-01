@@ -411,6 +411,8 @@ static uint32_t sr_GetNextSample(CPU *c, ComObj *s, const ComMethod *m) {
     r->cpu = c;
     int want = (M(1) & 0xFFFF) ? out_of_stream(r, M(1) & 0xFFFF) : -1;
     if ((M(1) & 0xFFFF) && want < 0) return E_INVALIDARG;
+    static int skip = -1; if (skip < 0) skip = getenv("RT_SKIP_VIDEO") != NULL;   // test runs: every video ends at once
+    if (skip) return NS_E_NO_MORE_SAMPLES;
     if (!pump(r, want)) return NS_E_NO_MORE_SAMPLES;
     int o = want;
     if (o < 0) {   // any stream: the earliest queued sample

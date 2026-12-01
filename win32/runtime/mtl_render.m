@@ -155,7 +155,31 @@ const Sm3ShaderInfo *mtlr_shader_info(uint32_t hash) {
     }
     return NULL;
 }
+static id<MTLFunction> function_raw(const Sm3ShaderInfo *s);
+static NSMutableDictionary<NSString *, id<MTLFunction>> *spec_on;   // functions with constants, specialized (alpha test on)
+// Metal refuses a pipeline built from a function that declares function constants unless the function was made with
+// newFunctionWithName:constantValues: (even when every constant is optional): specialize those with the defaults
 static id<MTLFunction> function(const Sm3ShaderInfo *s) {
+    id<MTLFunction> base = function_raw(s);
+    if (!base || base.functionConstantsDictionary.count == 0) return base;
+    NSString *k = @(s->function);
+    pthread_mutex_lock(&shader_mu);
+    if (!spec_on) spec_on = [NSMutableDictionary new];
+    id<MTLFunction> f = spec_on[k];
+    id<MTLLibrary> l = dyn_libs[k] ?: src_lib[k] ?: lib;
+    NSString *qn = src_qual[k] ?: k;
+    pthread_mutex_unlock(&shader_mu);
+    if (f) return f;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool on = true;
+    if ([base.functionConstantsDictionary objectForKey:@"rn_alpha_test_fc"]) [cv setConstantValue:&on type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
+    NSError *e = nil;
+    f = l ? [l newFunctionWithName:qn constantValues:cv error:&e] : nil;
+    if (!f) { rt_log("[mtl] %s: specializing failed: %s", s->function, e.localizedDescription.UTF8String); return base; }
+    pthread_mutex_lock(&shader_mu); spec_on[k] = f; pthread_mutex_unlock(&shader_mu);
+    return f;
+}
+static id<MTLFunction> function_raw(const Sm3ShaderInfo *s) {
     NSString *k = @(s->function);
     pthread_mutex_lock(&shader_mu);
     id<MTLFunction> f = functions[k];
@@ -172,8 +196,8 @@ static id<MTLFunction> function(const Sm3ShaderInfo *s) {
 }
 // a pixel function without its alpha test (function constant SM3_FC_ALPHA_TEST = false: no discard_fragment)
 static id<MTLFunction> function_no_alpha(const Sm3ShaderInfo *s) {
-    id<MTLFunction> base = function(s);
-    if (!base || ![base.functionConstantsDictionary objectForKey:@"rn_alpha_test_fc"]) return base;   // not guarded: as is
+    id<MTLFunction> base = function_raw(s);
+    if (!base || ![base.functionConstantsDictionary objectForKey:@"rn_alpha_test_fc"]) return function(s);   // not guarded: as is
     NSString *k = @(s->function);
     pthread_mutex_lock(&shader_mu);
     if (!no_alpha) no_alpha = [NSMutableDictionary new];
@@ -424,6 +448,12 @@ static id<MTLCommandBuffer> last_committed;
 void mtlr_set_window(uint32_t hwnd, int w, int h) {
     if (!active) return;
     if (!inflight) inflight = dispatch_semaphore_create(FRAMES);
+    if (!builtin) {   // renderers that convert every shader at run time never call mtlr_load_shaders
+        NSError *err = nil;
+        builtin = [dev newLibraryWithSource:@(builtin_src) options:nil error:&err];
+        if (!builtin) rt_fatal("[mtl] builtin shaders: %s", err.localizedDescription.UTF8String);
+        if (!functions) functions = [NSMutableDictionary new];
+    }
     if (mtlr_shadow()) {
         if (!layer) layer = (__bridge_transfer CAMetalLayer *)rt_cocoa_create_window(0xFFFF0001u, "Metal (shadow)", w, h);
     } else {
@@ -587,11 +617,34 @@ static void present_impl(int interval) {
         } else {
             float r[4] = {0, 0, 1, 1}; blit_to(dr.texture, b->tex, r, 1, MTLLoadActionDontCare);
         }
-        [cmd presentDrawable:dr];
+        // Frame pacing: a game capped at 60 on a 120 Hz (ProMotion) display has each frame appear at whichever
+        // refresh comes next, so frames stay up for 1, 2 or 3 refreshes: judder at a "locked" 60. Asking for at
+        // least one 60 Hz interval between presents spaces them evenly (RT_METAL_PACE=0: present as soon as ready;
+        // RT_METAL_PACE=<hz>: another rate)
+        static double pace_s = -1;
+        if (pace_s < 0) { const char *v = getenv("RT_METAL_PACE"); double hz = v ? atof(v) : 60; pace_s = hz > 0 ? 1.0 / hz : 0; }
+        static int perf = -1; if (perf < 0) perf = getenv("RT_METAL_PERF") != NULL;
+        if (perf) {   // the game's own cadence: time between presents (CPU side), 1 ms buckets 13..20, and the spread
+            static double lastp; static int ch[10], cn; static double mn = 1e9, mx = 0; double t = now_ms();
+            if (lastp > 0) { double d = t - lastp; int b = d < 14 ? 0 : d >= 21 ? 9 : (int)d - 13 + 1; ch[b < 0 ? 0 : b > 9 ? 9 : b]++; if (d < mn) mn = d; if (d > mx) mx = d; }
+            lastp = t;
+            if (++cn % 120 == 0) { rt_log("[pacing] present cadence ms: <14 %d | 14 %d | 15 %d | 16 %d | 17 %d | 18 %d | 19 %d | 20 %d | >=21 %d  (min %.2f max %.2f)", ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7], ch[9] + ch[8], mn, mx); memset(ch, 0, sizeof ch); mn = 1e9; mx = 0; }
+        }
+        if (pace_s > 0 && interval) [cmd presentDrawable:dr afterMinimumDuration:pace_s];
+        else [cmd presentDrawable:dr];
     }
     commit_cmd();
     if (++dbg[6] % 120 == 0) rt_log("[mtl] last 120 frames: draws %d, no encoder %d, no pipeline %d, passes %d, clears %d+%d, loads skipped %d; textures live %d (made %d, freed %d)",
                                      dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[7], tex_live, tex_made, tex_freed);
+    {   // RT_METAL_PERF=1: per 120 frames, wall time per frame, GPU time, drawable wait, pipeline compiles
+        static double t0; static int on = -1; if (on < 0) on = getenv("RT_METAL_PERF") != NULL;
+        if (on && dbg[6] % 120 == 0) {
+            double now = now_ms(), pso, dw; int pson; mtlr_frame_stats(&pso, &pson, &dw);
+            rt_log("[perf] %.2f ms/frame (%.1f fps), gpu %.2f ms/frame, drawable wait %.2f ms/frame, pso %d (%.1f ms)",
+                   t0 ? (now - t0) / 120 : 0, t0 ? 120000.0 / (now - t0) : 0, mtlr_gpu_ms() / 120, dw / 120, pson, pso);
+            t0 = now;
+        }
+    }
     if (dbg[6] % 120 == 0) memset(dbg, 0, sizeof dbg);
 }
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
@@ -603,6 +656,7 @@ static void commit_cmd(void) {
     end_encoder();
     uint64_t seq = ++committed_seq;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        if (b.status == MTLCommandBufferStatusError) { static int ne; if (ne++ < 20) rt_log("[mtl] GPU error (cmd %llu): %s", (unsigned long long)seq, b.error.localizedDescription.UTF8String); }
         double g = (b.GPUEndTime - b.GPUStartTime) * 1e3; if (g > 0) { pthread_mutex_lock(&gpu_mu); gpu_ms += g; pthread_mutex_unlock(&gpu_mu); }
         uint64_t c = __atomic_load_n(&completed_seq, __ATOMIC_ACQUIRE);
         while (c < seq && !__atomic_compare_exchange_n(&completed_seq, &c, seq, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -642,6 +696,7 @@ static struct {
     MtlTex tex[2][16]; MtlSampler samp[2][16];
     uint32_t vs, ps, layout;
     float consts[2][256 * 4]; int consts_dirty[2];
+    int iconsts[2][16][4]; uint32_t bconsts[2];
     int alpha_func, alpha_ref;
     Stream streams[16];
     uint32_t index_addr; int index_bytes;
@@ -661,6 +716,11 @@ void mtlr_set_blend(const MtlBlend rt[4], const float f[4]) { memcpy(st.blend, r
 void mtlr_set_depth_stencil(const MtlDepthStencil *d) { st.ds = *d; }
 void mtlr_set_raster(const MtlRaster *r) { st.rs = *r; }
 void mtlr_set_texture(int stage, int slot, MtlTex t, const MtlSampler *s) { st.tex[stage][slot] = t; if (s) st.samp[stage][slot] = *s; }
+void mtlr_set_consts_i(int stage, int first, const int *v, int count) {
+    if (stage < 0 || stage > 1 || first < 0 || first + count > 16) return;
+    memcpy(st.iconsts[stage][first], v, (size_t)count * 16);
+}
+void mtlr_set_consts_b(int stage, uint32_t bits) { if (stage >= 0 && stage <= 1) st.bconsts[stage] = bits; }
 void mtlr_set_consts(int stage, int first, const float *v, int count) {
     if (first < 0 || first + count > 256) return;
     memcpy(&st.consts[stage][first * 4], v, (size_t)count * 16); st.consts_dirty[stage] = 1;
@@ -1045,6 +1105,7 @@ static id<MTLSamplerState> sampler(const MtlSampler *s) {
     d.lodMinClamp = k.max_level;
     d.lodMaxClamp = FLT_MAX;
     if (@available(macOS 26.0, *)) d.lodBias = k.lod_bias;
+    if (k.dref) d.compareFunction = MTLCompareFunctionLessEqual;
     p = [dev newSamplerStateWithDescriptor:d];
     map_put(&samp_map, &k, sizeof k, h, (__bridge_retained void *)p);
     return p;
@@ -1492,6 +1553,16 @@ static int prepare_draw(void) {
             if (stage) [enc setFragmentBuffer:ring offset:o atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
             else [enc setVertexBuffer:ring offset:o atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
         }
+        if (s->cbv_mask & (1 << SM3_CBV_INT)) {
+            if (stage) [enc setFragmentBytes:st.iconsts[1] length:sizeof st.iconsts[1] atIndex:SM3_BUFFER_BASE + SM3_CBV_INT];
+            else [enc setVertexBytes:st.iconsts[0] length:sizeof st.iconsts[0] atIndex:SM3_BUFFER_BASE + SM3_CBV_INT];
+        }
+        if (s->cbv_mask & (1 << SM3_CBV_BOOL)) {
+            uint32_t b[16];   // sm3msl's cB_buf: one uint per boolean register (b0..b15), not a bitmask
+            for (int i = 0; i < 16; i++) b[i] = (st.bconsts[stage] >> i) & 1;
+            if (stage) [enc setFragmentBytes:b length:sizeof b atIndex:SM3_BUFFER_BASE + SM3_CBV_BOOL];
+            else [enc setVertexBytes:b length:sizeof b atIndex:SM3_BUFFER_BASE + SM3_CBV_BOOL];
+        }
         if (s->cbv_mask & (1 << SM3_CBV_ALPHA_TEST)) {
             Sm3AlphaTest a = {(uint32_t)st.alpha_func, 0, (uint32_t)st.alpha_ref};
             [enc setFragmentBytes:&a length:sizeof a atIndex:SM3_BUFFER_BASE + SM3_CBV_ALPHA_TEST];
@@ -1512,6 +1583,7 @@ static int prepare_draw(void) {
             Tex *x = tget(st.tex[stage][t]);
             if (!x || !x->tex) { ss[t].is_null = 1; continue; }
             ss[t].texture_type = s->sampler_type[t];
+            ss[t].use_dref = st.samp[stage][t].dref; ss[t].dref_clamp = 1; ss[t].dref_scale = 1;
             id<MTLTexture> v = sample_view(x, st.samp[stage][t].srgb);
             id<MTLSamplerState> sm = sampler(&st.samp[stage][t]);
             if (stage) { [enc setFragmentTexture:v atIndex:t]; [enc setFragmentSamplerState:sm atIndex:t]; }
@@ -1706,6 +1778,34 @@ void mtlr_debug_dump(const char *dir) {
     }
     rt_log("[mtl] dumped %d render targets to %s", n, dir);
 }
+
+typedef struct { id<MTLBuffer> buf; uint64_t seq; uint32_t bytes; } Readback;
+void *mtlr_tex_readback_start(MtlTex h, int face, int level, uint32_t pitch) {
+    @autoreleasepool {
+    Tex *t = tget(h); if (!t || !t->tex || !active) return NULL;
+    pend_flush(h); scr_read(h);
+    ensure_cmd(); end_encoder(); flush_uploads(cmd);
+    NSUInteger w = MAX(1u, t->d.width >> level), hh = MAX(1u, t->d.height >> level);
+    int bw; block_bytes(t->tex.pixelFormat, &bw);
+    NSUInteger rows = (hh + bw - 1) / bw;
+    Readback *r = calloc(1, sizeof *r);
+    r->bytes = (uint32_t)(pitch * rows);
+    r->buf = [dev newBufferWithLength:r->bytes options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> e = [cmd blitCommandEncoder];
+    [e copyFromTexture:t->tex sourceSlice:face sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, hh, 1)
+              toBuffer:r->buf destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * rows];
+    [e endEncoding];
+    r->seq = committed_seq + 1;   // the command buffer being encoded
+    return r;
+    }
+}
+void mtlr_tex_readback_finish(void *rb, void *dst) {
+    Readback *r = rb; if (!r) return;
+    mtlr_wait_seq(r->seq);
+    memcpy(dst, r->buf.contents, r->bytes);
+    mtlr_tex_readback_free(r);
+}
+void mtlr_tex_readback_free(void *rb) { Readback *r = rb; if (!r) return; r->buf = nil; free(r); }
 
 // read a level back to host memory (waits for the GPU): render-target readback (screenshots, save thumbnails)
 void mtlr_tex_download(MtlTex h, int face, int level, void *dst, uint32_t pitch) {

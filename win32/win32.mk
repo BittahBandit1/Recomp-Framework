@@ -29,7 +29,7 @@ CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
 GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
+TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(STARTS),--starts $(STARTS))
 
 gen:
 	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
@@ -48,7 +48,12 @@ W32_RT_M ?= cocoa32.m mtl_render.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping; none for a game with its own native renderer (no bridge, no DXVK or Vulkan in the build or the app)
 D3D9_BACKEND ?= dxvk
-ifeq ($(D3D9_BACKEND),dxvk)
+ifeq ($(D3D9_BACKEND),metal)
+# direct D3D9 -> Metal: the d3d9 bridge runs the game's D3D9 calls on d3d9_mtl.cpp (D3D9 on mtl_render.m + sm3msl),
+# no DXVK and no Vulkan in the build or the app
+W32_RT_CPP ?= d3d9_bridge.cpp d3d9_mtl.cpp
+D3D9_LIB    =
+else ifeq ($(D3D9_BACKEND),dxvk)
 W32_RT_CPP ?= d3d9_bridge.cpp
 D3D9_LIB    = $(DXVK_LIB)
 else

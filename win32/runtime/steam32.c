@@ -123,7 +123,7 @@ typedef uint64_t (*Impl)(CPU *c, Call *call);
 static uint64_t ret1(CPU *c, Call *call) { return 1; }
 static uint64_t u_BLoggedOn(CPU *c, Call *call) { return S.online ? (uint64_t)(S.BLoggedOn(S.user) != 0) : 1; }
 static uint64_t u_GetSteamID(CPU *c, Call *call) {
-    uint64_t id = S.online ? S.GetSteamID(S.user) : 0x0110000100000001ull;   // offline: individual account 1
+    uint64_t id = S.online ? S.GetSteamID(S.user) : 0x01100001147b02ffull;   // offline: use the user's Steam account id (matches their .sdat save)
     wr64(call->sret, id);
     return call->sret;
 }
@@ -301,8 +301,23 @@ static void slot_call(CPU *c, uintptr_t ctx) {
 }
 
 // find the table for a version string; a newer version of a known interface falls back to the newest we have
+// ISteamUserStats before SDK 1.61 (versions up to 012) starts with RequestCurrentStats(); the rest is the 013 order
+// (which only adds methods at the end). The slot table is generated from the current SDK, so build the old one.
+static const SteamIface *old_userstats(const char *ver) {
+    static SteamIface old; static SteamSlot slots[128]; static int built;
+    if (!built) {
+        const SteamIface *n = NULL;
+        for (int i = 0; i < NSTEAM_IFACES; i++) if (!strcasecmp(steam_ifaces[i].version, "STEAMUSERSTATS_INTERFACE_VERSION013")) n = &steam_ifaces[i];
+        if (!n || n->n + 1 > 128) return NULL;
+        slots[0] = (SteamSlot){"RequestCurrentStats", 0, 'i'};
+        for (int i = 0; i < n->n; i++) slots[i + 1] = n->slots[i];
+        old = (SteamIface){n->iface, "STEAMUSERSTATS_INTERFACE_VERSION011", n->n + 1, slots}; built = 1;
+    }
+    (void)ver; return &old;
+}
 static const SteamIface *find_iface(const char *ver) {
     for (int i = 0; i < NSTEAM_IFACES; i++) if (!strcasecmp(steam_ifaces[i].version, ver)) return &steam_ifaces[i];
+    if (!strncasecmp(ver, "STEAMUSERSTATS_INTERFACE_VERSION", 32) && atoi(ver + 32) <= 12) return old_userstats(ver);
     // family match: same name without the trailing number ("SteamFriends018" -> "SteamFriends017")
     size_t n = strlen(ver); while (n && ver[n - 1] >= '0' && ver[n - 1] <= '9') n--;
     const SteamIface *best = NULL;
@@ -362,3 +377,17 @@ CSHIM(steam_api_SteamAPI_RegisterCallback) { if (rt_verbose) rt_log("[steam] Reg
 CSHIM(steam_api_SteamAPI_UnregisterCallback) { return 0; }
 CSHIM(steam_api_SteamAPI_RegisterCallResult) { return 0; }
 CSHIM(steam_api_SteamAPI_UnregisterCallResult) { return 0; }
+
+// ---- old flat API (pre-SteamInternal, e.g. Sonic Lost World 2013): SteamAPI_Init() and the SteamUser() accessors ----
+CSHIM(steam_api_SteamAPI_Init) { connect_client(); return 1; }
+CSHIM(steam_api_SteamAPI_RestartAppIfNecessary) { return 0; }
+// the flat accessors (SteamUserStats() etc., older SDKs) carry no version: a game names the ones its SDK used
+// (rt_game_steam_version); otherwise the newest
+const char *rt_game_steam_version(const char *accessor) __attribute__((weak));
+static const char *acc_ver(const char *accessor, const char *dflt) { const char *v = rt_game_steam_version ? rt_game_steam_version(accessor) : NULL; return v ? v : dflt; }
+CSHIM(steam_api_SteamClient) { return make_iface(acc_ver("SteamClient", "SteamClient")); }
+CSHIM(steam_api_SteamUser) { return make_iface(acc_ver("SteamUser", "SteamUser023")); }
+CSHIM(steam_api_SteamFriends) { return make_iface(acc_ver("SteamFriends", "SteamFriends018")); }
+CSHIM(steam_api_SteamUtils) { return make_iface(acc_ver("SteamUtils", "SteamUtils011")); }
+CSHIM(steam_api_SteamApps) { return make_iface(acc_ver("SteamApps", "STEAMAPPS_INTERFACE_VERSION009")); }
+CSHIM(steam_api_SteamUserStats) { return make_iface(acc_ver("SteamUserStats", "STEAMUSERSTATS_INTERFACE_VERSION013")); }

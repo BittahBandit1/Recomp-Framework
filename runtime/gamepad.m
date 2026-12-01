@@ -32,6 +32,13 @@ static void device_change(void) {
     else change_pending = 1;
 }
 static void assign(GCController *gc) {
+    {   // RT_GAMEPAD_DELAY=<s> (testing): controllers present at start appear only after <s> seconds, like a pad
+        // switched on after the game started
+        static double t0; static int delay = -1;
+        if (delay < 0) { const char *e = getenv("RT_GAMEPAD_DELAY"); delay = e ? atoi(e) : 0; t0 = CFAbsoluteTimeGetCurrent(); }
+        double left = delay - (CFAbsoluteTimeGetCurrent() - t0);
+        if (left > 0) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ assign(gc); }); return; }
+    }
     pthread_mutex_lock(&pmu);
     int slot = -1;
     for (int i = 0; i < 4; i++) if (pads[i].gc == gc) slot = i;
@@ -102,6 +109,7 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
     int16_t ax[4] = { axis(g.leftThumbstick.xAxis.value), axis(g.leftThumbstick.yAxis.value),
                       axis(g.rightThumbstick.xAxis.value), axis(g.rightThumbstick.yAxis.value) };
     memcpy(s + 4, ax, 8);
+    if (memcmp(s, p->last, 2)) rt_log("[pad] buttons=0x%04x (A=%d B=%d X=%d Y=%d LB=%d RB=%d)", b, (b&XB_A)?1:0, (b&XB_B)?1:0, (b&XB_X)?1:0, (b&XB_Y)?1:0, (b&XB_LSHOULDER)?1:0, (b&XB_RSHOULDER)?1:0);
     if (memcmp(s, p->last, sizeof s)) { memcpy(p->last, s, sizeof s); p->packet++; }   // the packet number changes with the state
     memcpy(out, &p->packet, 4);
     memcpy(out + 4, s, 12);

@@ -69,6 +69,7 @@ typedef struct {
     uint8_t u, v, w;                // MTLSamplerAddressMode
     uint8_t border;                 // MTLSamplerBorderColor
     uint8_t srgb;                   // sample through an sRGB view
+    uint8_t dref;                   // depth-compare sampling (D3D9 hardware shadow maps): LessEqual
     float lod_bias, max_level;      // max_level: the most detailed level used (D3D MAXMIPLEVEL)
 } MtlSampler;
 void mtlr_set_texture(int stage, int slot, MtlTex t, const MtlSampler *s);   // stage SM3_STAGE_*
@@ -76,6 +77,8 @@ typedef struct { uint8_t stream, offset, format, usage, index; } MtlVertexElemen
 uint32_t mtlr_vertex_layout(const MtlVertexElement *e, int n);   // interned id
 void mtlr_set_shaders(uint32_t vs_hash, uint32_t ps_hash, uint32_t layout);
 void mtlr_set_consts(int stage, int first, const float *v, int count);   // float4 registers
+void mtlr_set_consts_i(int stage, int first, const int *v, int count);   // int4 registers (SM3_CBV_INT)
+void mtlr_set_consts_b(int stage, uint32_t bits);                        // bool registers, bit per register (SM3_CBV_BOOL)
 void mtlr_set_alpha_test(int func, int ref);                              // MTLCompareFunction (Always = off), 0..255
 void mtlr_set_stream(int i, uint32_t guest_addr, uint32_t stride, uint32_t instance_rate);   // rate 0 = per vertex
 void mtlr_set_indices(uint32_t guest_addr, int bytes_per_index);
@@ -115,6 +118,11 @@ enum {   // MTLVertexFormat
 // MTLSamplerBorderColor 0 transparent black 1 opaque black 2 opaque white
 void mtlr_debug_dump(const char *dir);  // RT_METAL_DUMP: write render targets as images
 void mtlr_tex_download(MtlTex t, int face, int level, void *dst, uint32_t pitch);   // waits for the GPU
+// asynchronous readback (D3D9 GetRenderTargetData): the copy is recorded in the frame's commands now; _finish waits
+// only for that copy (often done by then) and copies it to dst; _free drops one not needed any more
+void *mtlr_tex_readback_start(MtlTex t, int face, int level, uint32_t pitch);
+void mtlr_tex_readback_finish(void *rb, void *dst);
+void mtlr_tex_readback_free(void *rb);
 // cost since the last call: pipeline creation (ms, count) and the wait for a drawable (ms)
 void mtlr_frame_stats(double *pso_ms, int *pso_n, double *drawable_ms);
 // build the pipelines recorded by earlier runs (<data dir>/pipelines_v2.bin) in the background; after mtlr_load_shaders

@@ -77,13 +77,21 @@ int rt_mouse_dx, rt_mouse_dy, rt_mouse_dz;
     return l;
 }
 - (void)key:(NSEvent *)e down:(int)down {
-    uint8_t dik = dik_of(e.keyCode);
+    unsigned short kc = e.keyCode;
+    // RT_SHIFT_AS_RCTRL=1 (a game can make it its default): Mac keyboards have no right Control key, so either Shift
+    // reports as Right Ctrl (DIK_RCONTROL / VK_CONTROL extended), for games that bind an action there
+    static int shift_rctrl = -1;
+    if (shift_rctrl < 0) { const char *v = getenv("RT_SHIFT_AS_RCTRL"); shift_rctrl = v && strcmp(v, "0") != 0; }
+    int ext = kc == 0x3E;
+    if (shift_rctrl && (kc == 0x38 || kc == 0x3C)) { kc = 0x3E; ext = 1; static int n; if (n++ < 2) rt_log("[keys] Shift %s as Right Ctrl (RT_SHIFT_AS_RCTRL)", down ? "down" : "up"); }
+    uint8_t dik = dik_of(kc);
     if (dik) rt_dinput_key(dik, down);
-    uint8_t vk = vk_of(e.keyCode);
+    uint8_t vk = vk_of(kc);
     if (!vk) return;
     int repeat = down && rt_keys[vk];
     rt_keys[vk] = (uint8_t)down;
-    uint32_t lp = 1u | ((uint32_t)e.keyCode << 16) | (repeat ? 1u << 30 : 0) | (down ? 0 : 3u << 30);
+    if (ext && vk == 0x11) rt_keys[0xA3] = (uint8_t)down;   // VK_RCONTROL for GetKeyState / GetAsyncKeyState
+    uint32_t lp = 1u | ((uint32_t)kc << 16) | (ext ? 1u << 24 : 0) | (repeat ? 1u << 30 : 0) | (down ? 0 : 3u << 30);
     rt_post_message(self.hwnd, down ? 0x0100 : 0x0101, vk, lp);   // WM_KEYDOWN / WM_KEYUP
 }
 - (void)keyDown:(NSEvent *)e { [self key:e down:1]; }
@@ -131,7 +139,11 @@ static void cursor_apply(void) {   // main thread: hidden while the game hides i
 }
 - (void)windowDidResignKey:(NSNotification *)n {
     if (cursor_hidden) { [NSCursor unhide]; cursor_hidden = 0; }   // the cursor comes back over other apps
-    memset(rt_keys, 0, sizeof rt_keys); rt_post_message(self.hwnd, 0x0006, 0, 0);
+    memset(rt_keys, 0, sizeof rt_keys);   // keys held when focus left would otherwise stay down
+    // Games pause (or stop drawing) on WM_ACTIVATE(WA_INACTIVE). On a Mac the window is often visible beside another
+    // app, so keep the game running and only tell it focus left when RT_PAUSE_IN_BACKGROUND=1 asks for the Windows way.
+    static int pause_bg = -1; if (pause_bg < 0) pause_bg = getenv("RT_PAUSE_IN_BACKGROUND") != NULL;
+    if (pause_bg) rt_post_message(self.hwnd, 0x0006, 0, 0);
 }
 @end
 
@@ -177,7 +189,14 @@ void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *win = windows[@(hwnd)];
         if (!win) return;
-        [win setContentSize:NSMakeSize(w, h)];
+        // the window shows the game's w x h frame; bigger than the screen's usable area, it is scaled down to fit
+        // (same shape: the drawable keeps the full resolution)
+        NSRect vis = (win.screen ?: NSScreen.mainScreen).visibleFrame;
+        CGFloat title = win.frame.size.height - [win contentRectForFrameRect:win.frame].size.height;
+        CGFloat sc = MIN(1.0, MIN(vis.size.width / w, (vis.size.height - title) / h));
+        [win setContentSize:NSMakeSize(floor(w * sc), floor(h * sc))];
+        win.contentAspectRatio = NSMakeSize(w, h);
+        [win center];
         ((CAMetalLayer *)win.contentView.layer).drawableSize = CGSizeMake(w, h);
     });
 }
@@ -313,6 +332,24 @@ static void autokeys_start(void) {
     }
     const char *e = getenv("RT_AUTOKEYS");
     if (e) autokeys_schedule(e);
+    // RT_KEYS_FILE=<path>: live scripted input. Whenever the file appears, its contents (the RT_AUTOKEYS format, times
+    // counted from when it is read) are scheduled and the file is renamed to <path>.done.
+    const char *kf = getenv("RT_KEYS_FILE");
+    if (kf) {
+        char *path = strdup(kf);
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(t, ^{
+            FILE *f = fopen(path, "r"); if (!f) return;
+            char buf[4096]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
+            char done[1100]; snprintf(done, sizeof done, "%s.done", path); rename(path, done);
+            buf[strcspn(buf, "\r\n")] = 0;
+            rt_log("[keys] %s", buf);
+            if (buf[0]) autokeys_schedule(buf);
+        });
+        dispatch_resume(t);
+        static dispatch_source_t keep; keep = t;
+    }
 }
 static void autokeys_schedule(const char *e) {
     char *list = strdup(e), *save = NULL;
@@ -349,8 +386,67 @@ static void autokeys_schedule(const char *e) {
     for (NSNumber *h in windows) rt_post_message(h.unsignedIntValue, 0x0010, 0, 0);   // WM_CLOSE
     return NSTerminateCancel;
 }
+// Display menu: resolution / aspect ratio, saved to <data dir>/display.cfg and used from the next launch
+- (void)pickResolution:(NSMenuItem *)it {
+    extern char rt_data_dir[1024];
+    NSString *val = it.representedObject;
+    char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+    FILE *f = fopen(p, "w");
+    if (f) { if (val.length) fprintf(f, "resolution=%s\n", val.UTF8String); fclose(f); }
+    for (NSMenuItem *x in it.menu.supermenu.itemArray) for (NSMenuItem *y in x.submenu.itemArray) y.state = NSControlStateValueOff;
+    for (NSMenuItem *x in it.menu.supermenu.itemArray) x.state = NSControlStateValueOff;
+    it.state = NSControlStateValueOn;
+    // applied now: the window takes the new size and the game re-applies its screen settings at its next frame
+    extern void rt_resolution_set(int w, int h); extern void rt_cocoa_screen_pixels(int *w, int *h);
+    int w = 1280, h = 720;
+    if ([val isEqualToString:@"native"]) rt_cocoa_screen_pixels(&w, &h);
+    else if (val.length) sscanf(val.UTF8String, "%dx%d", &w, &h);
+    if (getenv("RT_RESOLUTION")) {
+        NSAlert *a = [NSAlert new]; a.messageText = @"RT_RESOLUTION is set";
+        a.informativeText = @"The environment's RT_RESOLUTION overrides the Display menu until it is removed."; [a runModal];
+        return;
+    }
+    rt_resolution_set(w, h);
+}
 @end
 static RtAppDelegate *app_delegate;
+static NSMenu *display_menu(id target) {
+    extern char rt_data_dir[1024];
+    char cur[64] = ""; { char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir); FILE *f = fopen(p, "r");
+        if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (!strncmp(line, "resolution=", 11)) { snprintf(cur, sizeof cur, "%s", line + 11); cur[strcspn(cur, "\r\n")] = 0; } fclose(f); } }
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"Display"];
+    NSString *curs = @(cur);
+    NSMenuItem *(^add)(NSMenu *, NSString *, NSString *) = ^NSMenuItem *(NSMenu *in, NSString *title, NSString *val) {
+        NSMenuItem *it = [in addItemWithTitle:title action:@selector(pickResolution:) keyEquivalent:@""];
+        it.target = target; it.representedObject = val;
+        if ([curs isEqualToString:val]) it.state = NSControlStateValueOn;
+        return it;
+    };
+    [m addItemWithTitle:@"Resolution" action:nil keyEquivalent:@""].enabled = NO;
+    add(m, @"Game Default (1280×720)", @"");
+    add(m, @"Native (this screen's size and shape)", @"native");
+    [m addItem:NSMenuItem.separatorItem];
+    static const struct { const char *name; int r[6][2]; } groups[] = {
+        {"16:9",   {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}}},
+        {"16:10",  {{1280, 800}, {1440, 900}, {1680, 1050}, {1920, 1200}, {2560, 1600}}},
+        {"3:2",    {{1440, 960}, {1920, 1280}, {2160, 1440}, {3000, 2000}}},
+        {"4:3",    {{1024, 768}, {1440, 1080}, {1600, 1200}, {2048, 1536}}},
+        {"18:9",   {{1440, 720}, {2160, 1080}, {2880, 1440}}},
+        {"19.5:9", {{1560, 720}, {2340, 1080}, {3120, 1440}}},
+        {"21:9",   {{2560, 1080}, {3440, 1440}, {5120, 2160}}},
+        {"32:9",   {{3840, 1080}, {5120, 1440}}},
+    };
+    for (unsigned g = 0; g < sizeof groups / sizeof *groups; g++) {
+        NSMenuItem *gi = [m addItemWithTitle:@(groups[g].name) action:nil keyEquivalent:@""];
+        NSMenu *sub = [[NSMenu alloc] initWithTitle:@(groups[g].name)]; gi.submenu = sub;
+        for (int i = 0; i < 6 && groups[g].r[i][0]; i++) {
+            NSString *v = [NSString stringWithFormat:@"%dx%d", groups[g].r[i][0], groups[g].r[i][1]];
+            NSMenuItem *it = add(sub, [NSString stringWithFormat:@"%d × %d", groups[g].r[i][0], groups[g].r[i][1]], v);
+            if (it.state == NSControlStateValueOn) gi.state = NSControlStateValueOn;
+        }
+    }
+    return m;
+}
 static void (*game_main)(void);
 static void *game_thread(void *p) { (void)p; game_main(); return NULL; }
 
@@ -358,13 +454,18 @@ void rt_cocoa_run(void (*fn)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // no App Nap: macOS would otherwise throttle the game's timers and frame pacing once its window is in the background
+        static id no_nap; no_nap = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                                                                   reason:@"game running"];
         NSMenu *bar = [NSMenu new], *app = [NSMenu new];
         NSMenuItem *item = [NSMenuItem new]; item.submenu = app; [bar addItem:item];
         NSMenuItem *fs = [app addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
         fs.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
         [app addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+        app_delegate = [RtAppDelegate new];
+        { NSMenuItem *d = [NSMenuItem new]; d.submenu = display_menu(app_delegate); [bar addItem:d]; }
         NSApp.mainMenu = bar;
-        app_delegate = [RtAppDelegate new]; NSApp.delegate = app_delegate;
+        NSApp.delegate = app_delegate;
         [NSApp finishLaunching];
         { extern void gamepad_start(void); gamepad_start(); }   // controllers are known before the game first asks
         autokeys_start();

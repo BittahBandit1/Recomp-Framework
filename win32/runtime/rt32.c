@@ -31,7 +31,7 @@ void rt_fatal(const char *fmt, ...) {
 // (rt_guest_window_hook, e.g. a Metal renderer's newBufferWithBytesNoCopy) would keep seeing the old pages. Released
 // regions are marked dirty and zeroed when they are handed out again.
 #define VM_GRAN   0x10000u
-#define VM_LO     0x01000000u            // above the image (0x400000 + ~10 MB)
+#define VM_LO     0x04000000u            // above the image (some 32-bit games have ~20 MB images, e.g. Sonic Lost World)
 #define VM_HI     0xFF000000u            // host-function trampolines live above
 #define VM_UNITS  ((VM_HI - VM_LO) / VM_GRAN)
 static uint32_t vm_owner[VM_UNITS];      // unit -> first unit of its allocation + 1 (0 = free)
@@ -73,7 +73,7 @@ uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot) {
             if (vm_owner[u]) { run = 0; continue; }
             if (++run == units) { first = u + 1 - units; break; }
         }
-        if (run != units) { pthread_mutex_unlock(&vm_mu); return 0; }
+        if (run != units) { pthread_mutex_unlock(&vm_mu); rt_log("[vm] gvm_alloc(%u bytes) failed: no free guest region", size); return 0; }
         vm_hint = first + units;
     }
     for (uint32_t k = 0; k < units; k++) vm_owner[first + k] = first + 1;
@@ -157,7 +157,7 @@ uint32_t gmalloc(uint32_t n) {
         uint32_t need = cs + 16;
         if (arena_cur + need > arena_end) {
             uint32_t a = gvm_alloc(0, 4u << 20, 1, 4);
-            if (!a) { pthread_mutex_unlock(&heap_mu); return 0; }
+            if (!a) { pthread_mutex_unlock(&heap_mu); rt_log("[heap] gmalloc(%u) arena alloc failed", n); return 0; }
             arena_cur = a; arena_end = a + (4u << 20);
         }
         p = arena_cur + 16;
@@ -181,6 +181,7 @@ uint32_t gcalloc(uint32_t n, uint32_t sz) {
     uint64_t t = (uint64_t)n * sz;
     if (t > 0xFFFFFFF0u) return 0;
     uint32_t p = gmalloc((uint32_t)t);
+    if (!p) rt_log("[heap] gcalloc(%u,%u) failed", n, sz);
     if (p) memset(G2H(p), 0, (size_t)t);
     return p;
 }
@@ -224,6 +225,7 @@ uint32_t rt_host_fn(gfn f, const char *name) {
     int i = __atomic_fetch_add(&nhostfn, 1, __ATOMIC_SEQ_CST);
     if (i >= NHOSTFN) rt_fatal("too many host functions");
     hostfns[i] = f; hostnames[i] = name;
+    rt_log("[hostfn] #%d = %s", i, name ? name : "?");
     return HOSTFN_BASE + 16u * (uint32_t)i;
 }
 
@@ -242,7 +244,7 @@ static const char *func_name(uint32_t a, char *buf, size_t n) {
     return buf;
 }
 
-static void guest_backtrace(CPU *c) {
+void guest_backtrace(CPU *c) {
     char b[96];
     fprintf(stderr, "[rt]   in %s  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
             func_name(c->fn, b, sizeof b), c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
@@ -404,7 +406,12 @@ uint32_t rt_teb_alloc(RtThread *t, uint32_t stack_lo, uint32_t stack_hi) {
     wr32(teb + 0x18, teb);                // Self
     wr32(teb + 0x20, 0x10);               // ClientId.UniqueProcess
     wr32(teb + 0x24, t->tid);             // ClientId.UniqueThread
-    wr32(teb + 0x2C, teb + 0x1000);       // ThreadLocalStoragePointer (static TLS array; the exe has none)
+    wr32(teb + 0x2C, teb + 0x1000);       // ThreadLocalStoragePointer (static TLS array)
+    // PE static TLS (.tls section): the game reads slot 0 as its thread-data container pointer, which its
+    // own (missing) initializer would otherwise have allocated. Give it a zeroed container so the lazy init
+    // in the game can fill it in. Slot 6 of the template is 0xFFFFFFFF.
+    wr32(teb + 0x1000 + 6 * 4, 0xFFFFFFFFu);
+    wr32(teb + 0x1000, gcalloc(1, 0x100));
     wr32(teb + 0x30, rt_peb);             // ProcessEnvironmentBlock
     t->teb = teb;
     return teb;
@@ -426,7 +433,40 @@ RtThread *rt_thread_new(uint32_t stack_size) {
     c->fsbase = rt_teb_alloc(t, c->stack_lo, c->stack_hi);
     return t;
 }
-void rt_thread_attach(RtThread *t) { pthread_setspecific(thread_key, t); }
+// RT_CPU_MONITOR=1: every 5 s, log the CPU use of each thread (guest threads are named "guest <tid>"), to find the
+// thread that limits the frame rate
+#include <mach/mach.h>
+#include <pthread/qos.h>
+static void *cpu_mon_main(void *p) {
+    (void)p;
+    for (;;) {
+        sleep(5);
+        thread_act_array_t th; mach_msg_type_number_t n;
+        if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) continue;
+        char line[3000]; size_t o = 0;
+        for (mach_msg_type_number_t i = 0; i < n; i++) {
+            thread_basic_info_data_t bi; mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &cnt) == KERN_SUCCESS && bi.cpu_usage > TH_USAGE_SCALE / 50) {
+                char nm[64] = "?"; pthread_t pt = pthread_from_mach_thread_np(th[i]); if (pt) pthread_getname_np(pt, nm, sizeof nm);
+                if (!nm[0]) snprintf(nm, sizeof nm, "#%u", i);
+                if (o < 2900) o += (size_t)snprintf(line + o, sizeof line - o, " [%s %.0f%%]", nm, bi.cpu_usage * 100.0 / TH_USAGE_SCALE);
+            }
+            mach_port_deallocate(mach_task_self(), th[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
+        rt_log("[cpu] threads over 2%%:%s", line);
+    }
+    return NULL;
+}
+void rt_thread_attach(RtThread *t) {
+    pthread_setspecific(thread_key, t);
+    char nm[32]; snprintf(nm, sizeof nm, "guest %u", t->tid); pthread_setname_np(nm);
+    // games run their frame loop and job threads with Windows' ~1 ms timer precision; macOS gives default-QoS threads
+    // timer slack (late wake-ups from Sleep/waits), so run guest threads as user-interactive (RT_GUEST_QOS_DEFAULT=1: don't)
+    if (!getenv("RT_GUEST_QOS_DEFAULT")) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    static int on = -1;
+    if (on < 0) { on = getenv("RT_CPU_MONITOR") != NULL; if (on) { pthread_t pt; pthread_create(&pt, NULL, cpu_mon_main, NULL); } }
+}
 
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
     uint32_t esp0 = c->esp;

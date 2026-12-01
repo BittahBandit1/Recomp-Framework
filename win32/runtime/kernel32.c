@@ -87,6 +87,35 @@ static void deadline(struct timespec *ts, uint32_t ms) {
     ts->tv_sec += ms / 1000; ts->tv_nsec += (long)(ms % 1000) * 1000000;
     if (ts->tv_nsec >= 1000000000) { ts->tv_sec++; ts->tv_nsec -= 1000000000; }
 }
+// ---- thread monitor (RT_THREAD_MONITOR=1): every 15 s, log each guest thread's last entered function and what it
+// is blocked on, to find threads that are stuck or never get work ----
+static unsigned mon_sets[4096];
+static RtThread *mon_t[64]; static volatile uint32_t mon_wait[64], mon_waitn[64]; static int mon_n, mon_on = -1;
+static int mon_slot(RtThread *t) {
+    if (!t) return -1;
+    for (int i = 0; i < mon_n; i++) if (mon_t[i] == t) return i;
+    if (mon_n < 64) { mon_t[mon_n] = t; return mon_n++; }
+    return -1;
+}
+static void *mon_main(void *p) {
+    (void)p;
+    for (;;) {
+        sleep(15);
+        pthread_mutex_lock(&h_mu);
+        for (int i = 0; i < mon_n; i++) {
+            RtThread *t = mon_t[i]; uint32_t h = mon_wait[i]; Handle *o = h ? hget(h) : NULL;
+            rt_log("[mon] tid=%u fn=0x%x %s", t->tid, t->cpu ? t->cpu->fn : 0,
+                   !h ? "running" : !o ? "waiting(?)" : o->type == H_SEM ? "waiting on semaphore" : o->type == H_EVENT ? "waiting on event" :
+                   o->type == H_THREAD ? "waiting on thread" : o->type == H_MUTEX ? "waiting on mutex" : "waiting");
+            if (o) rt_log("[mon]     handle 0x%x (%u handles) count=%d signaled=%d SetEvent calls=%u", h, mon_waitn[i], o->count, o->signaled, h / 4 < 4096 ? mon_sets[h / 4] : 0);
+        }
+        pthread_mutex_unlock(&h_mu);
+    }
+    return NULL;
+}
+static void mon_start(void) {
+    if (mon_on < 0) { mon_on = getenv("RT_THREAD_MONITOR") != NULL; if (mon_on) { pthread_t t; pthread_create(&t, NULL, mon_main, NULL); } }
+}
 void rt_run_apcs(void);
 static int apc_pending(void);
 static uint32_t wait_many(int n, const uint32_t *hs, int all, uint32_t ms, int alertable) {
@@ -104,11 +133,13 @@ static uint32_t wait_many(int n, const uint32_t *hs, int all, uint32_t ms, int a
         }
         if (alertable && apc_pending()) { pthread_mutex_unlock(&h_mu); rt_run_apcs(); return 0xC0; }   // WAIT_IO_COMPLETION
         if (ms == 0) { pthread_mutex_unlock(&h_mu); return WAIT_TIMEOUT; }
+        int ms_ = mon_on > 0 ? mon_slot(rt_thread()) : -1; if (ms_ >= 0) { mon_wait[ms_] = hs[0]; mon_waitn[ms_] = (uint32_t)n; }
         pthread_cond_t *cv = &h_cv;
         if (n == 1) { if (!o[0]->cv_init) { pthread_cond_init(&o[0]->cv, NULL); o[0]->cv_init = 1; } cv = &o[0]->cv; o[0]->waiters++; }
         else multi_waiters++;
         int r = ms == 0xFFFFFFFFu ? pthread_cond_wait(cv, &h_mu) : pthread_cond_timedwait(cv, &h_mu, &ts);
         if (n == 1) o[0]->waiters--; else multi_waiters--;
+        if (ms_ >= 0) mon_wait[ms_] = 0;
         if (r == ETIMEDOUT) { pthread_mutex_unlock(&h_mu); return WAIT_TIMEOUT; }
     }
 }
@@ -136,9 +167,14 @@ SHIM(kernel32_CreateEventA, 4) {
     LAST_ERROR = 0;
     return h;
 }
-SHIM(kernel32_SetEvent, 1) { pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) { o->signaled = 1; kick_obj(o); } pthread_mutex_unlock(&h_mu); return o != NULL; }
+SHIM(kernel32_SetEvent, 1) { pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) { o->signaled = 1; kick_obj(o); } if (ARG(0) / 4 < 4096) mon_sets[ARG(0) / 4]++; pthread_mutex_unlock(&h_mu); return o != NULL; }
 SHIM(kernel32_ResetEvent, 1) { pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) o->signaled = 0; pthread_mutex_unlock(&h_mu); return o != NULL; }
 SHIM(kernel32_CreateSemaphoreA, 4) {
+    uint32_t h = hnew(H_SEM); Handle *o = hget(h);
+    o->count = (int)ARG(1); o->max = (int)ARG(2);
+    return h;
+}
+SHIM(kernel32_CreateSemaphoreW, 4) {
     uint32_t h = hnew(H_SEM); Handle *o = hget(h);
     o->count = (int)ARG(1); o->max = (int)ARG(2);
     return h;
@@ -219,6 +255,7 @@ static void cs_init_fields(uint32_t cs) {
     wr32(cs + 0x08, 0); wr32(cs + 0x0C, 0); wr32(cs + 0x10, 0); wr32(cs + 0x14, 0);
 }
 SHIM(kernel32_InitializeCriticalSection, 1) { cs_init_fields(ARG(0)); cs_get(ARG(0)); return 0; }
+SHIM(kernel32_InitializeCriticalSectionAndSpinCount, 2) { cs_init_fields(ARG(0)); cs_get(ARG(0)); return 1; }
 SHIM(kernel32_DeleteCriticalSection, 1) { return 0; }
 SHIM(kernel32_EnterCriticalSection, 1) {
     uint32_t cs = ARG(0); pthread_mutex_lock(cs_get(cs));
@@ -250,6 +287,11 @@ static void *thread_main(void *p) {
     pthread_mutex_lock(&s->mu);
     while (s->suspended) pthread_cond_wait(&s->cv, &s->mu);
     pthread_mutex_unlock(&s->mu);
+    if (rt_verbose) {   // the CRT's _beginthreadex passes its own start routine; show the code addresses in its block too
+        char b[256]; int k = 0;
+        for (int i = 0; i < 0x60 && k < 200; i += 4) { uint32_t v = rd32(s->param + i); if (v >= 0x401000 && v < 0xd52000) k += snprintf(b + k, sizeof b - k, " +%x=0x%x", i, v); }
+        rt_log("[k32] thread tid=%u running start=0x%x param=0x%x%s", s->t->tid, s->start, s->param, k ? b : "");
+    }
     uint32_t r = guest_call(s->t->cpu, s->start, 1, &s->param);
     pthread_mutex_lock(&h_mu);
     Handle *o = hget(s->h);
@@ -261,6 +303,7 @@ static void *thread_main(void *p) {
 static ThreadStart *thread_starts[NHANDLES];
 SHIM(kernel32_CreateThread, 6) {
     uint32_t stack = ARG(1), start = ARG(2), param = ARG(3), flags = ARG(4), tidp = ARG(5);
+    mon_start(); if (mon_on > 0) { pthread_mutex_lock(&h_mu); mon_slot(rt_thread()); pthread_mutex_unlock(&h_mu); }
     RtThread *t = rt_thread_new(stack ? stack : 0x100000);
     uint32_t h = hnew(H_THREAD);
     Handle *o = hget(h); o->thread = t; t->handle = h;
@@ -268,6 +311,7 @@ SHIM(kernel32_CreateThread, 6) {
     s->t = t; s->start = start; s->param = param; s->h = h; s->suspended = (flags & 4) != 0;
     pthread_mutex_init(&s->mu, NULL); pthread_cond_init(&s->cv, NULL);
     thread_starts[(h - 0x100) / 4] = s;
+    if (mon_on > 0) { pthread_mutex_lock(&h_mu); mon_slot(t); pthread_mutex_unlock(&h_mu); }
     if (tidp) wr32(tidp, t->tid);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);   // host stack: translated frames are big
     pthread_create(&t->pt, &a, thread_main, s);
@@ -281,6 +325,7 @@ SHIM(kernel32_ResumeThread, 1) {
     ThreadStart *s = thread_starts[(h - 0x100) / 4];
     uint32_t prev = 0;
     if (s) { pthread_mutex_lock(&s->mu); prev = s->suspended; s->suspended = 0; pthread_cond_signal(&s->cv); pthread_mutex_unlock(&s->mu); }
+    if (rt_verbose) rt_log("[k32] ResumeThread(0x%x) tid=%u prev=%u%s", h, o->thread ? o->thread->tid : 0, prev, s ? "" : " (no start record)");
     return prev;
 }
 SHIM(kernel32_GetExitCodeThread, 2) {
@@ -294,9 +339,20 @@ SHIM(kernel32_SetThreadIdealProcessor, 2) { return 0; }
 SHIM(kernel32_GetCurrentThreadId, 0) { return rt_thread()->tid; }
 SHIM(kernel32_GetCurrentProcessId, 0) { return 0x10; }
 SHIM(kernel32_GetCurrentProcess, 0) { return 0xFFFFFFFFu; }
+// Windows Sleep(n) with timeBeginPeriod(1) wakes within about a millisecond; usleep on macOS overshoots by ~2 ms,
+// which games that pace frames with Sleep (Sonic Lost World sleeps the rest of each 16.7 ms frame) feel as a lower
+// frame rate (55 instead of 60 fps). Sleep to an absolute deadline on the high-resolution clock instead.
+static void precise_sleep_ms(uint32_t ms) {
+    if (!ms) { sched_yield(); return; }
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    uint64_t now = mach_absolute_time(), ticks = (uint64_t)ms * 1000000ull * tb.denom / tb.numer, end = now + ticks;
+    uint64_t spin = 1000000ull * tb.denom / tb.numer;   // the last millisecond: yield until the deadline (no timer slack)
+    if (ticks > spin) mach_wait_until(end - spin);
+    while (mach_absolute_time() < end) sched_yield();
+}
 SHIM(kernel32_Sleep, 1) {
     uint32_t ms = ARG(0);
-    if (!ms) sched_yield(); else usleep(ms * 1000u);
+    precise_sleep_ms(ms);
     return 0;
 }
 
@@ -318,11 +374,10 @@ void rt_run_apcs(void) {
     }
 }
 SHIM(kernel32_SleepEx, 2) {
-    uint32_t ms = ARG(0);
-    if (ARG(1) && apc_pending()) { rt_run_apcs(); return 0xC0; }
-    if (!ms) sched_yield(); else usleep(ms * 1000u);
-    if (ARG(1) && apc_pending()) { rt_run_apcs(); return 0xC0; }
-    return 0;
+    uint32_t ms = ARG(0), r_ = 0;
+    if (ARG(1) && apc_pending()) { rt_run_apcs(); r_ = 0xC0; }
+    else { precise_sleep_ms(ms); if (ARG(1) && apc_pending()) { rt_run_apcs(); r_ = 0xC0; } }
+    return r_;
 }
 
 // ---------------- files ----------------
@@ -640,13 +695,14 @@ SHIM(kernel32_GetCommandLineA, 0) { if (!cmdline_a) cmdline_a = gstrdup(rt_cmdli
 SHIM(kernel32_GetModuleHandleA, 1) {
     const char *n = STR(0);
     if (!n || !strcasecmp(n, rt_game.exe)) return gimage_base;
-    LAST_ERROR = 126; return 0;
+    // the runtime implements the system DLLs natively: any name the game asks about is "loaded"
+    return 0x60000000u;
 }
 SHIM(kernel32_GetModuleHandleW, 1) {
     char n[260]; if (!ARG(0)) return gimage_base;
     w_to_utf8(WSTR(0), n, sizeof n);
     if (!strcasecmp(n, rt_game.exe)) return gimage_base;
-    LAST_ERROR = 126; return 0;
+    return 0x60000000u;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
     char p[512]; snprintf(p, sizeof p, "%s\\%s", rt_game.win_dir, rt_game.exe);

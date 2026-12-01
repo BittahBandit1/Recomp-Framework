@@ -1,3 +1,4 @@
+#include <time.h>
 // user32 for 32-bit guests. Stage 1: windows exist as records (class, WndProc, rect, props) and messages flow through
 // a per-process queue, so the game's window setup and message pump run; the Cocoa window and real input come
 // with the Metal presenter (d3d9 layer), which attaches to the HWND the game passes to CreateDevice.
@@ -51,6 +52,27 @@ static uint32_t register_class(CPU *c, uint32_t wc, int wide) {
 }
 SHIM(user32_RegisterClassExA, 1) { return register_class(c, ARG(0), 0); }
 SHIM(user32_RegisterClassExW, 1) { return register_class(c, ARG(0), 1); }
+// classic RegisterClassA/W: WNDCLASSA has no cbSize (and no hIconSm), so fields sit 4 bytes earlier
+SHIM(user32_RegisterClassA, 1) {
+    if (nclasses >= 64) return 0;
+    WClass *k = &classes[nclasses];
+    k->style = rd32(ARG(0) + 0); k->wndproc = rd32(ARG(0) + 4);
+    uint32_t nm = rd32(ARG(0) + 36);
+    if (nm < 0x10000) snprintf(k->name, sizeof k->name, "#%u", nm);
+    else snprintf(k->name, sizeof k->name, "%s", (char *)G2H(nm));
+    if (rt_verbose) rt_log("[user32] RegisterClassA %s wndproc=0x%x", k->name, k->wndproc);
+    return 0xC000u + (uint32_t)nclasses++;
+}
+SHIM(user32_RegisterClassW, 1) {
+    if (nclasses >= 64) return 0;
+    WClass *k = &classes[nclasses];
+    k->style = rd32(ARG(0) + 0); k->wndproc = rd32(ARG(0) + 4);
+    uint32_t nm = rd32(ARG(0) + 36);
+    if (nm < 0x10000) snprintf(k->name, sizeof k->name, "#%u", nm);
+    else w_to_utf8(G2H(nm), k->name, sizeof k->name);
+    if (rt_verbose) rt_log("[user32] RegisterClassW %s wndproc=0x%x", k->name, k->wndproc);
+    return 0xC000u + (uint32_t)nclasses++;
+}
 
 static uint32_t create_window(CPU *c, int wide) {
     uint32_t exst = ARG(0), cls = ARG(1), title = ARG(2), style = ARG(3);
@@ -102,6 +124,60 @@ SHIM(user32_SetWindowLongA, 3) {
     else if (i == -21) { old = w->userdata; w->userdata = v; }
     return old;
 }
+SHIM(user32_GetWindowLongA, 2) {
+    Wnd *w = wget(ARG(0)); if (!w) return 0;
+    int32_t i = (int32_t)ARG(1);
+    if (i == -4) return w->wndproc;
+    if (i == -16) return w->style;
+    if (i == -20) return w->exstyle;
+    if (i == -21) return w->userdata;
+    return 0;
+}
+SHIM(user32_GetWindowLongW, 2) {
+    Wnd *w = wget(ARG(0)); if (!w) return 0;
+    int32_t i = (int32_t)ARG(1);
+    if (i == -4) return w->wndproc;
+    if (i == -16) return w->style;
+    if (i == -20) return w->exstyle;
+    if (i == -21) return w->userdata;
+    return 0;
+}
+SHIM(user32_SetRect, 5) {
+    uint32_t r = ARG(0);
+    if (r) { wr32(r, ARG(1)); wr32(r + 4, ARG(2)); wr32(r + 8, ARG(3)); wr32(r + 12, ARG(4)); }
+    return 1;
+}
+SHIM(user32_PostMessageA, 4) { rt_post_message(ARG(0), ARG(1), ARG(2), ARG(3)); return 1; }
+SHIM(user32_PostMessageW, 4) { rt_post_message(ARG(0), ARG(1), ARG(2), ARG(3)); return 1; }
+SHIM(user32_LoadImageA, 6) { return 0x80000001u; }   // dummy image handle (icons/cursors)
+SHIM(user32_LoadImageW, 6) { return 0x80000001u; }
+SHIM(user32_MonitorFromWindow, 2) { return 0x1; }     // single monitor
+SHIM(user32_MonitorFromPoint, 2) { return 0x1; }
+SHIM(user32_MonitorFromRect, 2) { return 0x1; }
+SHIM(user32_GetMonitorInfoA, 2) {
+    uint32_t mi = ARG(1);
+    if (mi) {
+        wr32(mi, 40);                                    // cbSize
+        wr32(mi + 4, 0); wr32(mi + 8, 0); wr32(mi + 12, (uint32_t)rt_screen_w); wr32(mi + 16, (uint32_t)rt_screen_h);
+        wr32(mi + 20, 0); wr32(mi + 24, 0); wr32(mi + 28, (uint32_t)rt_screen_w); wr32(mi + 32, (uint32_t)rt_screen_h);
+        wr32(mi + 36, 0);                                // dwFlags
+    }
+    return 1;
+}
+SHIM(user32_GetMonitorInfoW, 2) {
+    uint32_t mi = ARG(1);
+    if (mi) {
+        wr32(mi, 40);
+        wr32(mi + 4, 0); wr32(mi + 8, 0); wr32(mi + 12, (uint32_t)rt_screen_w); wr32(mi + 16, (uint32_t)rt_screen_h);
+        wr32(mi + 20, 0); wr32(mi + 24, 0); wr32(mi + 28, (uint32_t)rt_screen_w); wr32(mi + 32, (uint32_t)rt_screen_h);
+        wr32(mi + 36, 0);
+    }
+    return 1;
+}
+SHIM(user32_GetKeyboardState, 1) { if (ARG(0)) { uint8_t *d = G2H(ARG(0)); for (int i = 0; i < 256; i++) d[i] = rt_keys[i] ? 0x80 : 0; } return 1; }
+SHIM(user32_GetKeyState, 1) { return rt_keys[ARG(0) & 0xFF] ? 0x8000u : 0; }
+SHIM(user32_MapVirtualKeyA, 2) { return ARG(0); }
+SHIM(user32_GetKeyNameTextW, 3) { if (ARG(1)) wr16(ARG(1), 0); return 0; }
 SHIM(user32_SetPropA, 3) {
     Wnd *w = wget(ARG(0)); if (!w) return 0;
     char k[32]; if (ARG(1) < 0x10000) snprintf(k, sizeof k, "#%u", ARG(1)); else snprintf(k, sizeof k, "%s", STR(1));
@@ -124,11 +200,42 @@ static void wr_rect(uint32_t r, int l, int t, int rr, int b) { wr32(r, (uint32_t
 SHIM(user32_GetWindowRect, 2) { Wnd *w = wget(ARG(0)); if (!w) return 0; wr_rect(ARG(1), w->x, w->y, w->x + w->w, w->y + w->h); return 1; }
 SHIM(user32_GetClientRect, 2) { Wnd *w = wget(ARG(0)); if (!w) return 0; wr_rect(ARG(1), 0, 0, w->w, w->h); return 1; }
 SHIM(user32_AdjustWindowRect, 3) { return 1; }
+// RT_RESOLUTION=<w>x<h>: the game's resolution (window client size and back buffer) instead of the one it asks for
+// or the Display menu's choice, saved in <data dir>/display.cfg as "resolution=<w>x<h>" or "resolution=native" (the
+// screen's own pixel size and shape); the environment wins
+void rt_cocoa_screen_pixels(int *w, int *h);
+static int rw = -1, rh;
+int rt_resolution_override(int *w, int *h) {
+    if (rw < 0) {
+        char buf[64] = ""; const char *v = getenv("RT_RESOLUTION");
+        if (!v) {
+            char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+            FILE *f = fopen(p, "r");
+            if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (!strncmp(line, "resolution=", 11)) { snprintf(buf, sizeof buf, "%s", line + 11); buf[strcspn(buf, "\r\n")] = 0; } fclose(f); }
+            if (buf[0]) v = buf;
+        }
+        rw = 0;
+        if (v && !strcmp(v, "native")) rt_cocoa_screen_pixels(&rw, &rh);
+        else if (v && sscanf(v, "%dx%d", &rw, &rh) != 2) rw = 0;
+        if (rw <= 0 || rh <= 0) rw = 0;
+        if (rw) rt_log("[display] resolution %dx%d (%s)", rw, rh, getenv("RT_RESOLUTION") ? "RT_RESOLUTION" : v);
+    }
+    if (!rw) return 0;
+    *w = rw; *h = rh; return 1;
+}
 SHIM(user32_SetWindowPos, 7) {
     Wnd *w = wget(ARG(0)); if (!w) return 0;
     uint32_t fl = ARG(6);
     if (!(fl & 2)) { w->x = (int32_t)ARG(2); w->y = (int32_t)ARG(3); }
-    if (!(fl & 1)) { w->w = (int32_t)ARG(4); w->h = (int32_t)ARG(5); if (w->layer) rt_cocoa_set_size(ARG(0), w->w, w->h); }
+    if (!(fl & 1)) {
+        // the size the game asks for, or RT_RESOLUTION=<w>x<h> (the window's client area = the game's resolution;
+        // the Mac window is scaled down to fit the screen when that is larger)
+        int rw, rh;
+        if (rt_resolution_override(&rw, &rh)) { w->w = rw; w->h = rh; }
+        else if ((int32_t)ARG(4) > 2 && (int32_t)ARG(5) > 2) { w->w = (int32_t)ARG(4); w->h = (int32_t)ARG(5); }
+        rt_log("[user32] SetWindowPos(0x%x) asked %dx%d -> %dx%d", ARG(0), (int32_t)ARG(4), (int32_t)ARG(5), w->w, w->h);
+        if (w->layer) rt_cocoa_set_size(ARG(0), w->w, w->h);
+    }
     return 1;
 }
 SHIM(user32_GetSystemMetrics, 1) {
@@ -150,6 +257,12 @@ SHIM(user32_PeekMessageA, 5) {
 }
 SHIM(user32_TranslateMessage, 1) { return 0; }
 SHIM(user32_DispatchMessageW, 1) { uint32_t m = ARG(0); return send(c, rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12)); }
+SHIM(user32_DispatchMessageA, 1) { uint32_t m = ARG(0); return send(c, rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12)); }
+SHIM(user32_GetCursorInfo, 1) {
+    uint32_t p = ARG(0);
+    if (p) { wr32(p, 20); wr32(p + 4, 0); wr32(p + 8, 0); wr32(p + 12, 0); wr32(p + 16, 0); }
+    return 1;
+}
 SHIM(user32_SendMessageA, 4) { if (trace_msg > 0) rt_log("[user32] SendMessageA(0x%x) from 0x%x", ARG(1), rd32(c->esp)); return send(c, ARG(0), ARG(1), ARG(2), ARG(3)); }
 SHIM(user32_SendMessageW, 4) { if (trace_msg > 0) rt_log("[user32] SendMessageW(0x%x) from 0x%x", ARG(1), rd32(c->esp)); return send(c, ARG(0), ARG(1), ARG(2), ARG(3)); }
 volatile int rt_quitting;   // the game asked to quit (rt32.c: lenient about its teardown)
@@ -192,3 +305,31 @@ SHIM(user32_MessageBoxA, 4) { rt_log("[user32] MessageBox \"%s\": %s", STR(2) ? 
 SHIM(user32_EmptyClipboard, 0) { return 1; }
 SHIM(user32_SetClipboardData, 2) { return ARG(1); }
 SHIM(user32_CloseClipboard, 0) { return 1; }
+
+// live resolution changes (Display menu): the new size, then the D3D9 device reports itself lost until the game
+// resets it (pp_in gives the reset the new size). RT_TEST_RESET=<s> (testing): ask for a reset after <s> seconds.
+static volatile int reset_wanted;
+void rt_cocoa_set_size(uint32_t hwnd, int w, int h);
+// apply a resolution now: the game window's client size changes and the game gets WM_SIZE, which makes it reset its
+// D3D9 device; pp_in gives that reset the new size (w = 0: the game's own size from then on)
+void rt_resolution_set(int w, int h) {
+    extern uint64_t rt_last_surface_hwnd;
+    rw = w > 0 && h > 0 ? w : 0; rh = h;
+    __atomic_store_n(&reset_wanted, 1, __ATOMIC_RELEASE);
+    uint32_t hw = (uint32_t)rt_last_surface_hwnd; Wnd *wd = wget(hw);
+    rt_log("[display] resolution %dx%d requested (window %x)", w, h, hw);
+    if (!wd || !rw) return;
+    wd->w = rw; wd->h = rh;
+    if (wd->layer) rt_cocoa_set_size(hw, rw, rh);
+    rt_post_message(hw, 0x0005, 0, (uint32_t)(rw & 0xFFFF) | ((uint32_t)rh << 16));   // WM_SIZE, SIZE_RESTORED
+}
+int rt_d3d9_reset_wanted(void) {
+    static double t0; static int test = -1;   // RT_TEST_RESET=<s> + RT_TEST_RES=<w>x<h> (testing): switch after <s> s
+    if (test < 0) { const char *v = getenv("RT_TEST_RESET"); test = v ? atoi(v) : 0; t0 = (double)time(NULL); }
+    if (test > 0 && time(NULL) - t0 >= test) {
+        test = 0; int w = 0, h = 0; const char *r = getenv("RT_TEST_RES");
+        if (r && sscanf(r, "%dx%d", &w, &h) == 2) rt_resolution_set(w, h);
+    }
+    return __atomic_load_n(&reset_wanted, __ATOMIC_ACQUIRE);
+}
+void rt_d3d9_reset_done(void) { __atomic_store_n(&reset_wanted, 0, __ATOMIC_RELEASE); }

@@ -18,6 +18,8 @@ SHIM(winmm_timeEndPeriod, 1) { return 0; }
 SHIM(advapi32_RegOpenKeyExA, 5) { return 2; }   // ERROR_FILE_NOT_FOUND
 SHIM(advapi32_RegQueryValueExA, 6) { return 2; }
 SHIM(advapi32_RegCloseKey, 1) { return 0; }
+SHIM(advapi32_RegCreateKeyExA, 9) { if (ARG(7)) wr32(ARG(7), 0x80000000u); if (ARG(8)) wr32(ARG(8), 1); return 0; }
+SHIM(advapi32_RegSetValueExA, 6) { return 0; }
 
 // ---- shell32 ----
 SHIM(shell32_SHGetFolderPathA, 5) {
@@ -32,9 +34,13 @@ SHIM(shell32_DragAcceptFiles, 2) { return 0; }
 
 // ---- ole32 / oleaut32 ----
 SHIM(ole32_CoInitialize, 1) { return 0; }
+SHIM(ole32_CoInitializeEx, 2) { return 0; }
 SHIM(ole32_CoUninitialize, 0) { return 0; }
-SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG
+SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG (except XAudio2, which CRI ADX2 creates through COM)
     const uint8_t *g = gp(ARG(0));
+    // CLSID_XAudio2: disabled again - with the device live the CRI audio init (F_9994ba) corrupts its stack and
+    // crashes at startup, before the window even opens. Re-enable with the ASR output-voice fix in place.
+    (void)0;
     if (g) rt_log("[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
                   *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], rd32(c->esp));
     if (ARG(4)) wr32(ARG(4), 0);
@@ -104,6 +110,25 @@ SHIM(xinput1_4_ord4, 3) {   // XInputGetCapabilities(user, flags, XINPUT_CAPABIL
     return 0;
 }
 SHIM(xinput1_4_ord5, 1) { return 0; }      // XInputEnable
+// XInput 1.3 (the game imports the 1.3 ordinals) — same controllers, same layout
+SHIM(xinput1_3_ord2, 2) {   // XInputGetState
+    uint8_t st[16];
+    int real = gamepad_state((int)ARG(0), st, 0);
+    if (ARG(0) == 0 && rt_auto_pad_on) {
+        static uint32_t pkt; static uint16_t last;
+        if (!real) memset(st, 0, 16);
+        uint16_t b; memcpy(&b, st + 4, 2); b |= rt_auto_pad; memcpy(st + 4, &b, 2);
+        if (b != last) { last = b; pkt++; }
+        uint32_t pk; memcpy(&pk, st, 4); pk += pkt; memcpy(st, &pk, 4);
+        real = 1;
+    }
+    if (!real) return 1167;    // ERROR_DEVICE_NOT_CONNECTED
+    if (ARG(1)) memcpy(G2H(ARG(1)), st, 16);
+    return 0;
+}
+SHIM(xinput1_3_ord3, 2) { uint32_t v = ARG(1); return gamepad_rumble((int)ARG(0), v ? rd16(v) : 0, v ? rd16(v + 2) : 0) ? 0 : 1167; }
+SHIM(xinput1_3_ord4, 3) { if (!gamepad_connected((int)ARG(0)) && !(ARG(0) == 0 && rt_auto_pad_on)) return 1167; uint32_t p = ARG(2); if (p) { memset(G2H(p), 0, 20); wr8(p, 1); wr8(p + 1, 1); wr16(p + 2, 0x0001); wr16(p + 4, 0xF3FF); wr8(p + 6, 0xFF); wr8(p + 7, 0xFF); for (int i = 0; i < 4; i++) wr16(p + 8 + 2 * i, 0xFFC0); wr16(p + 16, 0xFFFF); wr16(p + 18, 0xFFFF); } return 0; }
+SHIM(xinput1_3_ord5, 1) { return 0; }
 // gamepad.m's hooks: the game window gets WM_DEVICECHANGE on connects/disconnects
 uint64_t rt_last_surface_hwnd;
 void win_from_cocoa(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp) {
