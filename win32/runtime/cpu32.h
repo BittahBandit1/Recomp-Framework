@@ -7,7 +7,12 @@
 #include <string.h>
 #include <math.h>
 
-#ifndef GUEST_BASE
+#if defined(RT_GUEST_BASE_DYNAMIC)
+// iOS: apps can't map 1 TiB up, so the window goes wherever the kernel puts it (4 GiB aligned when it can) and the
+// base is a variable, set once by rt_init before any guest code runs
+extern uintptr_t rt_guest_base;
+#define GUEST_BASE rt_guest_base
+#elif !defined(GUEST_BASE)
 #define GUEST_BASE 0x10000000000ull   // 1 TiB: far from the main image, dyld's shared cache and malloc zones
 #endif
 #define G2H(a) ((void *)(uintptr_t)(GUEST_BASE + (uint32_t)(a)))

@@ -1,6 +1,9 @@
 // Import binding: every IAT slot gets the guest-callable address of its shim, so `call [slot]` through a register
 // (mov esi, [__imp_X] ; call esi -- MSVC x86 does that for repeated calls) reaches the same native code as the
 // direct calls the translator emits. GetProcAddress resolves names through the same tables.
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "rt32.h"
 #include <ctype.h>
 #include <strings.h>
@@ -90,6 +93,34 @@ static void ansi_to_utf8(const char *in, char *out, size_t n) {
     }
     out[o] = 0;
 }
+#if !defined(__APPLE__) || TARGET_OS_IPHONE   // case-sensitive file systems (Linux, iOS)
+// Windows (and macOS) file names are case-insensitive, Linux's are not: when a path doesn't exist as written, each
+// component is matched against the folder's entries ignoring case (a missing tail stays as written, for new files)
+#include <dirent.h>
+#include <unistd.h>
+void rt_fold_case(char *path, size_t n) {
+    if (!path[0] || access(path, F_OK) == 0) return;
+    char res[1024]; size_t rl = 0;
+    const char *p = path;
+    if (*p == '/') { res[rl++] = '/'; p++; }
+    res[rl] = 0;
+    while (*p) {
+        const char *e = strchr(p, '/'); size_t cl = e ? (size_t)(e - p) : strlen(p);
+        char comp[256]; if (cl >= sizeof comp) return; memcpy(comp, p, cl); comp[cl] = 0;
+        char cand[1024]; snprintf(cand, sizeof cand, "%s%s%s", res, (rl && res[rl - 1] != '/') ? "/" : "", comp);
+        if (access(cand[0] ? cand : ".", F_OK) != 0) {
+            DIR *d = opendir(rl ? res : "."); struct dirent *de; int found = 0;
+            while (d && (de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); found = 1; break; }
+            if (d) closedir(d);
+            snprintf(cand, sizeof cand, "%s%s%s", res, (rl && res[rl - 1] != '/') ? "/" : "", comp);
+            if (!found) { snprintf(cand, sizeof cand, "%s%s%s", res, (rl && res[rl - 1] != '/') ? "/" : "", p); snprintf(path, n, "%s", cand); return; }
+        }
+        snprintf(res, sizeof res, "%s", cand); rl = strlen(res);
+        p += cl; while (*p == '/') p++;
+    }
+    snprintf(path, n, "%s", res);
+}
+#endif
 // The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
 // letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
 const char *rt_host_path(const char *win, char *out, size_t n) {
@@ -104,5 +135,8 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
     if (s) { for (; *s && k + 1 < sizeof tmp; s++) tmp[k++] = *s; tmp[k] = 0; }
     for (char *p = tmp; *p; p++) if (*p == '\\') *p = '/';
     ansi_to_utf8(tmp, out, n);
+#if !defined(__APPLE__) || TARGET_OS_IPHONE   // case-sensitive file systems (Linux, iOS)
+    rt_fold_case(out, n);
+#endif
     return out;
 }

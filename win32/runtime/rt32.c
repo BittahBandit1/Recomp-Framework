@@ -6,6 +6,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <execinfo.h>
 
 int rt_verbose;
@@ -85,7 +88,9 @@ uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot) {
         if (vm_dirty[first + k]) {
             uint8_t *h = G2H(ga + k * VM_GRAN);
             mprotect(h, VM_GRAN, PROT_READ | PROT_WRITE);
-            madvise(h, VM_GRAN, MADV_FREE_REUSE);       // pages marked reusable can otherwise still be discarded later
+            #ifdef MADV_FREE_REUSE
+            madvise(h, VM_GRAN, MADV_FREE_REUSE);
+#endif       // pages marked reusable can otherwise still be discarded later
             memset(h, 0, VM_GRAN); mprotect(h, VM_GRAN, PROT_NONE);
             vm_dirty[first + k] = 0;
         }
@@ -102,7 +107,11 @@ int gvm_free(uint32_t addr) {
     uint32_t n = vm_len[u];
     for (uint32_t k = 0; k < n; k++) { vm_owner[u + k] = 0; vm_dirty[u + k] = 1; }
     mprotect(G2H(addr), (size_t)n * VM_GRAN, PROT_READ | PROT_WRITE);
-    madvise(G2H(addr), (size_t)n * VM_GRAN, MADV_FREE_REUSABLE);    // give the pages back; zeroed on reuse
+    #ifdef MADV_FREE_REUSABLE
+    madvise(G2H(addr), (size_t)n * VM_GRAN, MADV_FREE_REUSABLE);
+#else
+    madvise(G2H(addr), (size_t)n * VM_GRAN, MADV_DONTNEED);   // Linux: dropped pages read back as zeros
+#endif    // give the pages back; zeroed on reuse
     mprotect(G2H(addr), (size_t)n * VM_GRAN, PROT_NONE);
     if (u < vm_hint) vm_hint = u;
     pthread_mutex_unlock(&vm_mu);
@@ -435,6 +444,7 @@ RtThread *rt_thread_new(uint32_t stack_size) {
 }
 // RT_CPU_MONITOR=1: every 5 s, log the CPU use of each thread (guest threads are named "guest <tid>"), to find the
 // thread that limits the frame rate
+#ifdef __APPLE__
 #include <mach/mach.h>
 #include <pthread/qos.h>
 static void *cpu_mon_main(void *p) {
@@ -458,14 +468,20 @@ static void *cpu_mon_main(void *p) {
     }
     return NULL;
 }
+#endif
 void rt_thread_attach(RtThread *t) {
     pthread_setspecific(thread_key, t);
-    char nm[32]; snprintf(nm, sizeof nm, "guest %u", t->tid); pthread_setname_np(nm);
+    char nm[32]; snprintf(nm, sizeof nm, "guest %u", t->tid);
+#ifdef __APPLE__
+    pthread_setname_np(nm);
     // games run their frame loop and job threads with Windows' ~1 ms timer precision; macOS gives default-QoS threads
     // timer slack (late wake-ups from Sleep/waits), so run guest threads as user-interactive (RT_GUEST_QOS_DEFAULT=1: don't)
     if (!getenv("RT_GUEST_QOS_DEFAULT")) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     static int on = -1;
     if (on < 0) { on = getenv("RT_CPU_MONITOR") != NULL; if (on) { pthread_t pt; pthread_create(&pt, NULL, cpu_mon_main, NULL); } }
+#else
+    pthread_setname_np(pthread_self(), nm);
+#endif
 }
 
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
@@ -541,7 +557,11 @@ char rt_game_dir[1024], rt_data_dir[1024], rt_exe_dir[1024];
 void rt_log_to_file(const char *name) {
     if (isatty(2) || getenv("RT_LOG_STDERR")) return;   // RT_LOG_STDERR=1: scripts reading the output keep it
     char log[1100], a[1100], b[1100];
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     snprintf(log, sizeof log, "%s/Library/Logs/%s.log", getenv("HOME") ? getenv("HOME") : "/tmp", name);
+#else
+    snprintf(log, sizeof log, "%s/%s.log", rt_data_dir[0] ? rt_data_dir : "/tmp", name);   // next to the saves
+#endif
     int stem = (int)(strlen(log) - 4);
     for (int k = 4; k >= 2; k--) {   // prev3 -> prev4, prev2 -> prev3, prev -> prev2
         if (k == 2) snprintf(a, sizeof a, "%.*s.prev.log", stem, log);
@@ -556,25 +576,52 @@ void rt_log_to_file(const char *name) {
 void (*rt_guest_window_hook)(void *base, uint64_t size);
 int rt_game_main(int argc, char **argv);   // game.c: settings, then rt_run
 
+#ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
 #include <libgen.h>
+#ifdef RT_GUEST_BASE_DYNAMIC
+uintptr_t rt_guest_base;
+#endif
 void rt_init(const char *image_path) {
     if (getenv("RT_WATCH")) rt_watch_addr = (uint32_t)strtoul(getenv("RT_WATCH"), NULL, 16);
     pthread_key_create(&thread_key, NULL);
+#ifdef __APPLE__
     { char exe[1024]; uint32_t n = sizeof exe; if (_NSGetExecutablePath(exe, &n) == 0) snprintf(rt_exe_dir, sizeof rt_exe_dir, "%s", dirname(exe)); }
+#else
+    { char exe[1024]; ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1); if (n > 0) { exe[n] = 0; snprintf(rt_exe_dir, sizeof rt_exe_dir, "%s", dirname(exe)); } }
+#endif
     char found[2048];
     if (!image_path) {   // rt_game.image: app bundle Resources, next to the binary, one folder up (build/<binary>)
-        const char *rel[] = {"/../Resources/", "/", "/../"};
-        for (int i = 0; i < 3 && !image_path; i++) {
+        const char *rel[] = {"/../Resources/", "/", "/../", "/../share/game/"};
+        for (int i = 0; i < 4 && !image_path; i++) {
             snprintf(found, sizeof found, "%s%s%s", rt_exe_dir, rel[i], rt_game.image);
             if (access(found, R_OK) == 0) image_path = found;
         }
         if (!image_path) rt_fatal("the game image %s was not found next to %s (build it with the game project's Makefile)", rt_game.image, rt_exe_dir);
     }
+#ifdef RT_GUEST_BASE_DYNAMIC
+    // anywhere the kernel has 4 GiB: aligned to 4 GiB if it also has room for that (reserve 8, keep the aligned 4)
+    void *m = mmap(NULL, 2ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (m != MAP_FAILED) {
+        uintptr_t a = ((uintptr_t)m + (1ull << 32) - 1) & ~((1ull << 32) - 1);
+        if (a > (uintptr_t)m) munmap(m, a - (uintptr_t)m);
+        uintptr_t end = (uintptr_t)m + (2ull << 32);
+        if (end > a + (1ull << 32)) munmap((void *)(a + (1ull << 32)), end - (a + (1ull << 32)));
+        m = (void *)a;
+    } else {
+        m = mmap(NULL, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) rt_fatal("couldn't reserve 4 GiB of address space for the game (errno %d)", errno);
+        rt_log("[rt] guest window not 4 GiB aligned (not enough address space for that)");
+    }
+    rt_guest_base = (uintptr_t)m;
+    rt_log("[rt] guest window at %p", m);
+#else
     void *want = (void *)(uintptr_t)GUEST_BASE;
     // mapped read/write (lazily, nothing is committed) so a GPU API can wrap it, then protected
     void *m = mmap(want, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m != want) rt_fatal("couldn't reserve the guest address space at %p (got %p)", want, m);
+#endif
     if (rt_guest_window_hook) rt_guest_window_hook(m, 1ull << 32);
     mprotect(m, 1ull << 32, PROT_NONE);
     struct sigaction sa = {0};

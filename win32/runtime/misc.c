@@ -4,7 +4,7 @@
 #include "rt32.h"
 #include <time.h>
 #include <sys/stat.h>
-#include <mach/mach_time.h>
+#include "mach_compat.h"
 
 // ---- winmm ----
 SHIM(winmm_timeGetTime, 0) {
@@ -38,9 +38,13 @@ SHIM(ole32_CoInitializeEx, 2) { return 0; }
 SHIM(ole32_CoUninitialize, 0) { return 0; }
 SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG (except XAudio2, which CRI ADX2 creates through COM)
     const uint8_t *g = gp(ARG(0));
-    // CLSID_XAudio2: disabled again - with the device live the CRI audio init (F_9994ba) corrupts its stack and
-    // crashes at startup, before the window even opens. Re-enable with the ASR output-voice fix in place.
-    (void)0;
+    // CLSID_XAudio2 / CLSID_XAudio2_Debug (2.7, DirectX SDK June 2010): the XAudio2 2.7 engine (xaudio2_9.c)
+    static const uint8_t xa27[16] = {0x85, 0x86, 0x50, 0x5a, 0x54, 0xa2, 0xba, 0x4f, 0x9b, 0x82, 0x9a, 0x24, 0xb0, 0x03, 0x06, 0xaf};
+    static const uint8_t xa27d[16] = {0x35, 0xea, 0x05, 0xdb, 0x29, 0x03, 0x4b, 0x4d, 0xa5, 0x3a, 0x6d, 0xea, 0xd0, 0x3d, 0x38, 0x52};
+    if (g && (!memcmp(g, xa27, 16) || !memcmp(g, xa27d, 16)) && !getenv("RT_NO_AUDIO")) {
+        extern uint32_t xaudio2_create_object(uint32_t out);
+        return xaudio2_create_object(ARG(4));
+    }
     if (g) rt_log("[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
                   *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], rd32(c->esp));
     if (ARG(4)) wr32(ARG(4), 0);

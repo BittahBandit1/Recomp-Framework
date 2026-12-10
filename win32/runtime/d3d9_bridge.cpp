@@ -19,6 +19,7 @@
 #include <d3d9.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <mutex>
 #include <string>
@@ -218,6 +219,46 @@ void cap_pre(Wrap *w, CPU *c, const ComMethod *m) {
     }
     if (present) {
         char f[1300], f2[1300]; snprintf(f, sizeof f, "%s/capture", cap_dir());
+        // a frame sequence: <dir>/sequence holding "<frames> <every> <shrink>" captures the back buffer of every
+        // <every>-th Present for <frames> captures, shrunk by <shrink> (seq_NNNN.raw, same header), for checking
+        // motion and animation speed; each is logged with its time
+        static int seq_left, seq_every = 1, seq_shrink = 4, seq_n, seq_count; static double seq_t0;
+        snprintf(f2, sizeof f2, "%s/sequence", cap_dir());
+        if (!seq_left && access(f2, F_OK) == 0) {
+            FILE *q = fopen(f2, "r"); int a = 0, b = 1, c = 4;
+            if (q) { if (fscanf(q, "%d %d %d", &a, &b, &c) < 1) a = 0; fclose(q); }
+            char f3[1300]; snprintf(f3, sizeof f3, "%s/sequence.done", cap_dir()); rename(f2, f3);
+            seq_left = a; seq_every = b > 0 ? b : 1; seq_shrink = c > 0 ? c : 1; seq_n = 0; seq_count = 0;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); seq_t0 = ts.tv_sec + ts.tv_nsec * 1e-9;
+            rt_log("[seq] start: %d frames, every %d, shrink %d", seq_left, seq_every, seq_shrink);
+        }
+        if (seq_left > 0 && g_cap_dev && (seq_count++ % seq_every) == 0) {
+            IDirect3DSurface9 *bb = nullptr;
+            if (SUCCEEDED(g_cap_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+                D3DSURFACE_DESC d; bb->GetDesc(&d);
+                IDirect3DSurface9 *sys = nullptr;
+                if (SUCCEEDED(g_cap_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) && sys) {
+                    D3DLOCKED_RECT lr;
+                    if (SUCCEEDED(g_cap_dev->GetRenderTargetData(bb, sys)) && SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+                        uint32_t w = d.Width / seq_shrink, h = d.Height / seq_shrink;
+                        std::vector<uint32_t> px((size_t)w * h);
+                        for (uint32_t y = 0; y < h; y++) {
+                            const uint32_t *row = (const uint32_t *)((const uint8_t *)lr.pBits + (size_t)lr.Pitch * y * seq_shrink);
+                            for (uint32_t x = 0; x < w; x++) px[(size_t)y * w + x] = row[x * seq_shrink];
+                        }
+                        sys->UnlockRect();
+                        char p[1300]; snprintf(p, sizeof p, "%s/seq_%04d.raw", cap_dir(), seq_n);
+                        if (FILE *o = fopen(p, "wb")) { uint32_t hdr[4] = {w, h, (uint32_t)d.Format, w * 4}; fwrite(hdr, 4, 4, o); fwrite(px.data(), 4, px.size(), o); fclose(o); }
+                        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                        rt_log("[seq] %04d t=%.4f", seq_n, ts.tv_sec + ts.tv_nsec * 1e-9 - seq_t0);
+                        seq_n++; seq_left--;
+                    }
+                    sys->Release();
+                }
+                bb->Release();
+            }
+            if (!seq_left) rt_log("[seq] done: %d frames", seq_n);
+        }
         if (access(f, F_OK) == 0) {
             snprintf(f2, sizeof f2, "%s/capture.done", cap_dir()); rename(f, f2);
             g_cap = 1; g_cap_seq = 0; g_cap_calls = 0; rt_log("[cap] capturing the next frame");
@@ -653,7 +694,19 @@ void *rt_window_layer(uint32_t hwnd);
 void rt_window_size(uint32_t hwnd, int *w, int *h);
 void rt_cocoa_screen_size(int *w, int *h);
 }
+#ifdef __APPLE__
 void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) { int a = 0, b = 0; rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b); *w = (uint32_t)a; *h = (uint32_t)b; }
+#else
+// Linux (sdl32.c): the window's real pixel size (fullscreen on the device's screen), DXVK scales the back buffer to it
+extern "C" { void rt_sdl_window_pixels(void *win, uint32_t *w, uint32_t *h); const char *const *rt_sdl_vulkan_extensions(void);
+             int rt_sdl_vulkan_surface(void *win, void *instance, uint64_t *surface); }
+void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) {
+    rt_sdl_window_pixels(rt_window_layer((uint32_t)(uintptr_t)hwnd), w, h);
+    if (!*w || !*h) { int a = 0, b = 0; rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b); *w = (uint32_t)a; *h = (uint32_t)b; }
+}
+const char *const *wsi_extensions(void) { return rt_sdl_vulkan_extensions(); }
+int wsi_surface(void *hwnd, void *instance, void *gipa, uint64_t *surface) { (void)gipa; return rt_sdl_vulkan_surface(rt_window_layer((uint32_t)(uintptr_t)hwnd), instance, surface); }
+#endif
 void *wsi_layer(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd); }
 int wsi_is_window(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd) != nullptr; }
 int wsi_fullscreen(void *hwnd, int on) { return rt_cocoa_set_fullscreen((uint32_t)(uintptr_t)hwnd, on); }
@@ -666,6 +719,10 @@ bool readable(const std::string &p) { return access(p.c_str(), R_OK) == 0; }
 // The Vulkan driver: KosmicKrisp built by `make kosmickrisp` (<exe dir>/kosmickrisp in a dev build; in an app
 // bundle the ICD json is in Contents/Resources/kosmickrisp and the driver + loader in Contents/Frameworks/kosmickrisp).
 // VK_DRIVER_FILES / VK_ICD_FILENAMES set by the user win.
+#ifndef __APPLE__
+// Linux: the Vulkan driver comes from the system (or the Flatpak's bundled Mesa, chosen by its launcher)
+void setup_vulkan() {}
+#else
 void setup_vulkan() {
     std::string exe = rt_exe_dir;
     const char *vars[] = {"VK_DRIVER_FILES", "VK_ICD_FILENAMES"};
@@ -683,6 +740,7 @@ void setup_vulkan() {
     }
     if (!user_icd) rt_log("[d3d9] no bundled KosmicKrisp (make kosmickrisp); using the system's Vulkan drivers");
 }
+#endif
 
 }   // namespace
 extern "C" IDirect3D9 *d3d9mtl_Direct3DCreate9(UINT) __attribute__((weak));   // d3d9_mtl.cpp, D3D9_BACKEND=metal
@@ -698,13 +756,19 @@ PFN_Create9 load_backend() {
     setenv("DXVK_LOG_PATH", logs.c_str(), 0);
     setenv("DXVK_SHADER_CACHE_PATH", logs.c_str(), 0);
     setenv("DXVK_STATE_CACHE_PATH", logs.c_str(), 0);
-    setenv("DXVK_FRAME_RATE", "0", 0);   // no built-in limiter: CAMetalLayer's vsync paces the frames
+    setenv("DXVK_FRAME_RATE", "0", 0);   // no built-in limiter: the swap chain's vsync paces the frames
     const char *path = getenv("RT_D3D9_LIBRARY");
     std::vector<std::string> tries;
     if (path) tries.push_back(path);
+#ifdef __APPLE__
     tries.push_back(std::string(rt_exe_dir) + "/../Frameworks/libdxvk_d3d9.dylib");
     tries.push_back(std::string(rt_exe_dir) + "/dxvk/libdxvk_d3d9.dylib");
     tries.push_back("libdxvk_d3d9.dylib");
+#else
+    tries.push_back(std::string(rt_exe_dir) + "/../lib/libdxvk_d3d9.so");
+    tries.push_back(std::string(rt_exe_dir) + "/dxvk/libdxvk_d3d9.so");
+    tries.push_back("libdxvk_d3d9.so");
+#endif
     void *lib = nullptr;
     for (auto &t : tries) if ((lib = dlopen(t.c_str(), RTLD_NOW | RTLD_LOCAL))) { rt_log("[d3d9] backend: %s", t.c_str()); break; }
     if (!lib) { rt_log("[d3d9] no d3d9 backend found (set RT_D3D9_LIBRARY): %s", dlerror()); return nullptr; }
@@ -712,6 +776,9 @@ PFN_Create9 load_backend() {
     if (setcb) {
         static DxvkHostWsiCallbacks cb = {};
         cb.version = 1; cb.get_window_size = wsi_size; cb.get_metal_layer = wsi_layer; cb.is_window = wsi_is_window; cb.get_display = wsi_display; cb.set_fullscreen = wsi_fullscreen;
+#ifndef __APPLE__
+        cb.version = 2; cb.get_instance_extensions = wsi_extensions; cb.create_surface = wsi_surface;
+#endif
         setcb(&cb);
         setenv("DXVK_WSI_DRIVER", "Host", 0);
     }

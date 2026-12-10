@@ -28,7 +28,7 @@ void mtlr_set_gamma(const uint16_t ramp[768]);   // D3D-style ramp (256 red, gre
 
 // ---- textures ----
 enum { MTLR_TEX_2D, MTLR_TEX_CUBE, MTLR_TEX_3D };
-enum { MTLR_USE_SAMPLE = 1, MTLR_USE_TARGET = 2 };
+enum { MTLR_USE_SAMPLE = 1, MTLR_USE_TARGET = 2, MTLR_USE_WRITE = 4 };
 enum { MTLR_SWZ_RGBA, MTLR_SWZ_RGB1, MTLR_SWZ_RRR1, MTLR_SWZ_RRRG, MTLR_SWZ_000R };   // L8, A8L8, A8 ...
 typedef struct {
     uint8_t type, levels, samples, usage, swizzle;
@@ -148,3 +148,26 @@ void mtlr_wait_shaders(void);
 int mtlr_init_shaders_only(void);   // the Metal device only: load and compile shaders without a game (returns 0 without Metal)
 // threads without an autorelease pool (a game's own threads) that encode: drain it after each frame's work
 void mtlr_drain_pool(void);
+
+// ---- MetalFX temporal anti-aliasing / upscaling ----
+void mtlr_set_mfx(int on);
+int mtlr_mfx_on(void);
+int mtlr_mfx_supported(void);
+void mtlr_mfx_jsign(float s);
+void mtlr_mfx_mvsign(float s);   // testing: sign of the jitter handed to MetalFX
+// color: the jittered scene (render-scale size); depth: its depth (same size); jitter in pixels (the viewport offset
+// the scene was drawn with, y down); matrices column-major: the inverse of this frame's unjittered view-projection and
+// the previous frame's view-projection. Returns the out_w x out_h result (0 if it can't run).
+MtlTex mtlr_mfx_upscale(MtlTex color, MtlTex depth, uint32_t out_w, uint32_t out_h, float jx, float jy,
+                        const float inv_cur[16], const float prev[16], int reset);
+void mtlr_mfx_debug(int on);   // testing: show the motion vectors (x100) instead of the image
+// the next draw is a moving object: prev = the vertex shader's float constants as they were last frame (its own
+// transform and last frame's camera); vs_tokens: the bound vertex shader's bytecode (its motion variant is built from it)
+void mtlr_mv_next(const float prev[256 * 4], const uint32_t *vs_tokens, uint32_t ntok);
+void mtlr_mv_reset(void);   // frame end: drop the recorded moving draws
+void mtlr_set_fxaa(int on);
+// ---- MSAA ----
+void mtlr_set_msaa(int samples);       // 1 = off
+int mtlr_msaa(void);
+int mtlr_msaa_supported(int samples);
+void mtlr_tex_msaa_ok(MtlTex t);       // this target may be drawn multisampled (the 3D scene's color / depth)

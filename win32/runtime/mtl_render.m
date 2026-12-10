@@ -2,6 +2,10 @@
 // and uploaded from any thread.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#define RT_HAS_METALFX 1
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -32,6 +36,11 @@ static NSMutableDictionary<NSString *, id<MTLFunction>> *functions;
 static void wrap_guest(void *base, uint64_t size) {
     dev = rt_metal_device();
     if (!dev) return;
+    if (size > dev.maxBufferLength) {   // iOS GPUs cap a buffer's size: wrap the low part, where a 32-bit game's heap is
+        uint64_t cap = dev.maxBufferLength & ~(uint64_t)0xFFFF;
+        rt_log("[mtl] the GPU caps buffers at %llu MiB: Metal sees guest memory below 0x%llx only", (unsigned long long)(cap >> 20), (unsigned long long)cap);
+        size = cap;
+    }
     guest = [dev newBufferWithBytesNoCopy:base length:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
     if (!guest) { rt_log("[mtl] couldn't wrap the guest window as a Metal buffer"); return; }
     queue = [dev newCommandQueueWithMaxCommandBufferCount:16];
@@ -74,7 +83,21 @@ static const char *builtin_src =
     "  float4 c = t.sample(s, i.t); float3 x = saturate(c.rgb) * 255.0; float3 f = fract(x); uint3 k = uint3(x);"
     "  uint3 k1 = min(k + 1, uint3(255));"
     "  return float4(mix(lut[k.r].r, lut[k1.r].r, f.r), mix(lut[k.g].g, lut[k1.g].g, f.g), mix(lut[k.b].b, lut[k1.b].b, f.b), c.a); }\n"
-    "fragment float4 blit_ps(BV i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.t); }\n";
+    "fragment float4 blit_ps(BV i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.t); }\n"
+    // FXAA (luma edge detect + directional blur): the optional anti-aliasing pass on the final image
+    "fragment float4 fxaa_ps(BV i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float2 &inv [[buffer(0)]]) {"
+    "  float3 nw = t.sample(s, i.t + float2(-1,-1)*inv).rgb; float3 ne = t.sample(s, i.t + float2(1,-1)*inv).rgb;"
+    "  float3 sw = t.sample(s, i.t + float2(-1,1)*inv).rgb; float3 se = t.sample(s, i.t + float2(1,1)*inv).rgb;"
+    "  float3 m = t.sample(s, i.t).rgb; float3 lu = float3(0.299, 0.587, 0.114);"
+    "  float lNW = dot(nw, lu), lNE = dot(ne, lu), lSW = dot(sw, lu), lSE = dot(se, lu), lM = dot(m, lu);"
+    "  float lMin = min(lM, min(min(lNW,lNE), min(lSW,lSE))); float lMax = max(lM, max(max(lNW,lNE), max(lSW,lSE)));"
+    "  float2 dir = float2(-((lNW+lNE)-(lSW+lSE)), ((lNW+lSW)-(lNE+lSE)));"
+    "  float dr = max((lNW+lNE+lSW+lSE)*0.25*0.125, 1.0/128.0);"
+    "  float rcp = 1.0/(min(abs(dir.x), abs(dir.y)) + dr);"
+    "  dir = clamp(dir*rcp, -8.0, 8.0) * inv;"
+    "  float3 A = 0.5*(t.sample(s, i.t + dir*(1.0/3.0-0.5)).rgb + t.sample(s, i.t + dir*(2.0/3.0-0.5)).rgb);"
+    "  float3 B = A*0.5 + 0.25*(t.sample(s, i.t - dir*0.5).rgb + t.sample(s, i.t + dir*0.5).rgb);"
+    "  float lB = dot(B, lu); return float4((lB < lMin || lB > lMax) ? A : B, 1.0); }\n";
 
 static void load_source_batches(const char *dir);
 static NSMutableDictionary<NSString *, id<MTLLibrary>> *src_lib;
@@ -274,6 +297,7 @@ typedef struct {
     id<MTLTexture> tex, sample, srgb, target_srgb;   // sample: swizzled view; srgb: sRGB sampling view
     MtlTexDesc d;
     int is_depth;
+    id<MTLTexture> ms; int ms_n; uint8_t ms_ok;   // MSAA: a multisampled twin drawn into in its place (msaa_pass)
 } Tex;
 static Tex *texs; static uint32_t ntex = 1;      // handles are not reused
 static pthread_mutex_t tex_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -292,6 +316,33 @@ static MTLPixelFormat srgb_of(MTLPixelFormat f) {
     }
 }
 static Tex *tget(MtlTex h) { return h && h < ntex ? &texs[h] : NULL; }
+// ---- MSAA (the Anti-aliasing menu's MSAA modes) ----
+// Textures the caller marks (mtlr_tex_msaa_ok: the 3D scene's color and depth targets) are drawn through a
+// multisampled twin of the same format, resolved into the texture itself at the end of every pass (depth: sample
+// 0), so everything that samples them later sees an ordinary texture. A pass uses MSAA only when every attachment
+// is marked: the UI, the post chain's other targets and the backbuffer stay single-sampled.
+static int msaa_n = 1, enc_samples = 1;
+int mtlr_msaa_supported(int n);
+void mtlr_set_msaa(int n) {   // the most samples up to n that this GPU supports
+    int want = n;
+    while (n > 1 && !mtlr_msaa_supported(n)) n /= 2;
+    if (n != want && want > 1) rt_log("[mtl] MSAA %dx not supported here: %dx", want, n > 1 ? n : 1);
+    msaa_n = n > 1 ? n : 1;
+}
+int mtlr_msaa(void) { return msaa_n; }
+int mtlr_msaa_supported(int n) { id<MTLDevice> d = dev ? dev : MTLCreateSystemDefaultDevice(); return d && [d supportsTextureSampleCount:(NSUInteger)n]; }
+void mtlr_tex_msaa_ok(MtlTex t) { Tex *x = tget(t); if (x) x->ms_ok = 1; }
+static id<MTLTexture> msaa_twin(Tex *x) {
+    if (!x->ms || x->ms_n != msaa_n) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.textureType = MTLTextureType2DMultisample; td.pixelFormat = x->tex.pixelFormat;
+        td.width = x->tex.width; td.height = x->tex.height; td.sampleCount = (NSUInteger)msaa_n;
+        td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+        x->ms = [dev newTextureWithDescriptor:td]; x->ms_n = msaa_n;
+        if (!x->ms) { rt_log("[mtl] MSAA %dx twin %lux%lu failed", msaa_n, (unsigned long)td.width, (unsigned long)td.height); x->ms_ok = 0; }
+    }
+    return x->ms;
+}
 
 MtlTex mtlr_tex_create(const MtlTexDesc *d) {
     @autoreleasepool {
@@ -303,8 +354,9 @@ MtlTex mtlr_tex_create(const MtlTexDesc *d) {
     td.width = d->width; td.height = d->height; td.depth = d->type == MTLR_TEX_3D ? d->depth : 1;
     td.mipmapLevelCount = d->levels ? d->levels : 1;
     td.sampleCount = d->samples > 1 ? d->samples : 1;
-    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | ((d->usage & MTLR_USE_TARGET) ? MTLTextureUsageRenderTarget : 0);
-    td.storageMode = (d->usage & MTLR_USE_TARGET) || d->samples > 1 ? MTLStorageModePrivate : MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | ((d->usage & MTLR_USE_TARGET) ? MTLTextureUsageRenderTarget : 0) |
+               ((d->usage & MTLR_USE_WRITE) ? MTLTextureUsageShaderWrite : 0);
+    td.storageMode = (d->usage & (MTLR_USE_TARGET | MTLR_USE_WRITE)) || d->samples > 1 ? MTLStorageModePrivate : MTLStorageModeShared;
     id<MTLTexture> t = [dev newTextureWithDescriptor:td];
     if (t) { tex_live++; tex_made++; }
     if (!t) { rt_log("[mtl] texture %ux%u format %u failed", d->width, d->height, d->format); return 0; }
@@ -541,8 +593,40 @@ static void gamma_to(id<MTLTexture> dst, id<MTLTexture> src) {
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
 }
+// FXAA: the optional final-image anti-aliasing pass (RT_FXAA / the Display menu). Runs instead of the plain blit.
+static id<MTLRenderPipelineState> fxaa_pso; static int fxaa_on;
+static int mfx_mode;   // MetalFX temporal: 0 off, 1 on (see mtlr_mfx_upscale)
+void mtlr_set_fxaa(int on) { fxaa_on = on; }
+int mtlr_fxaa_on(void) { return fxaa_on; }
+static void fxaa_to(id<MTLTexture> dst, id<MTLTexture> src) {
+    if (!fxaa_pso) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [builtin newFunctionWithName:@"blit_vs"]; d.fragmentFunction = [builtin newFunctionWithName:@"fxaa_ps"];
+        d.colorAttachments[0].pixelFormat = dst.pixelFormat;
+        fxaa_pso = [dev newRenderPipelineStateWithDescriptor:d error:nil];
+        if (!fxaa_pso) rt_log("[mtl] FXAA pipeline failed to build");
+    }
+    if (!fxaa_pso) return;
+    float r[4] = {0, 0, 1, 1};
+    static id<MTLSamplerState> lin;
+    if (!lin) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; lin = [dev newSamplerStateWithDescriptor:sd]; }
+    float inv[2] = {1.0f / (float)src.width, 1.0f / (float)src.height};
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = dst; p.colorAttachments[0].loadAction = MTLLoadActionDontCare; p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:fxaa_pso];
+    [e setVertexBytes:r length:16 atIndex:0];
+    [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:lin atIndex:0];
+    [e setFragmentBytes:inv length:8 atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+}
+// frame cap: the Display menu / display.cfg sets it live (RT_METAL_PACE still works when unset here)
+static double pace_override = -1;
+void mtlr_set_pace(double hz) { pace_override = hz > 0 ? 1.0 / hz : 0; }   // 0 = uncapped (vsync still applies)
+double mtlr_pace_hz(void) { return pace_override > 0 ? 1.0 / pace_override : (pace_override == 0 ? 0 : -1); }
 static uint32_t frame_no;
-static void commit_cmd(void);
+static void commit_cmd(void); double mtlr_gpu_tag_ms(int i);
 // per-frame cost counters (mtlr_frame_stats)
 static double fs_pso_ms, fs_drawable_ms; static int fs_pso_n;
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
@@ -562,13 +646,23 @@ void mtlr_drain_pool(void) {   // the calling thread's pool: drained and started
     frame_pool = objc_autoreleasePoolPush();
 }
 static void present_impl(int interval);
+static void gpu_frame_tick(void);
 void mtlr_present(int interval) {
+    gpu_frame_tick();
     if (!frame_pool) frame_pool = objc_autoreleasePoolPush();
     present_impl(interval);
     mtlr_drain_pool();
 }
 static void present_impl(int interval) {
     if (!active || !backbuf) return;
+#if TARGET_OS_IPHONE
+    { extern void rt_app_wait_active(void); rt_app_wait_active(); }   // iOS: no GPU work from the background (uikit32.m)
+#endif
+    {   // RT_FXAA=1 (or on): enable the FXAA final pass unless the app already set it via mtlr_set_fxaa
+        static int inited; if (!inited) { inited = 1; const char *v = getenv("RT_FXAA");
+            if (v && *v && (atoi(v) > 0 || !strcmp(v, "on") || !strcmp(v, "true"))) fxaa_on = 1; }
+    {   static int once; if (!once) { once = 1; const char *v = getenv("RT_MFX"); if (v && atoi(v) > 0) mfx_mode = 1; } }   // MetalFX (testing; the menu sets it)
+    }
     pend_flush(backbuf);
     frame_no++;
     { static int f, on = -1, report; if (on < 0) on = getenv("RT_METAL_PASSES") != NULL; f++;
@@ -602,7 +696,11 @@ static void present_impl(int interval) {
     }
     {   // sync interval 0 (D3DPRESENT_INTERVAL_IMMEDIATE / vsync off): present as soon as rendered
         BOOL sync = interval != 0;
+#if TARGET_OS_OSX
         if (layer.displaySyncEnabled != sync) layer.displaySyncEnabled = sync;
+#else
+        (void)sync;   // iOS always presents in sync with the display
+#endif
     }
     double td = now_ms();
     id<CAMetalDrawable> dr = [layer nextDrawable];
@@ -610,7 +708,8 @@ static void present_impl(int interval) {
     if (!dr) { static int n; if (n++ < 5) rt_log("[mtl] present: no drawable (layer %p)", (__bridge void *)layer); }
     if (dr) {
         Tex *b = tget(backbuf);
-        if (gamma_on) gamma_to(dr.texture, b->tex);
+        if (fxaa_on) fxaa_to(dr.texture, b->tex);
+        else if (gamma_on) gamma_to(dr.texture, b->tex);
         else if (dr.texture.width == b->tex.width && dr.texture.height == b->tex.height) {
             id<MTLBlitCommandEncoder> e = [cmd blitCommandEncoder];
             [e copyFromTexture:b->tex toTexture:dr.texture]; [e endEncoding];
@@ -622,7 +721,8 @@ static void present_impl(int interval) {
         // least one 60 Hz interval between presents spaces them evenly (RT_METAL_PACE=0: present as soon as ready;
         // RT_METAL_PACE=<hz>: another rate)
         static double pace_s = -1;
-        if (pace_s < 0) { const char *v = getenv("RT_METAL_PACE"); double hz = v ? atof(v) : 60; pace_s = hz > 0 ? 1.0 / hz : 0; }
+        if (pace_override >= 0) pace_s = pace_override;
+        else if (pace_s < 0) { const char *v = getenv("RT_METAL_PACE"); double hz = v ? atof(v) : 60; pace_s = hz > 0 ? 1.0 / hz : 0; }
         static int perf = -1; if (perf < 0) perf = getenv("RT_METAL_PERF") != NULL;
         if (perf) {   // the game's own cadence: time between presents (CPU side), 1 ms buckets 13..20, and the spread
             static double lastp; static int ch[10], cn; static double mn = 1e9, mx = 0; double t = now_ms();
@@ -630,8 +730,12 @@ static void present_impl(int interval) {
             lastp = t;
             if (++cn % 120 == 0) { rt_log("[pacing] present cadence ms: <14 %d | 14 %d | 15 %d | 16 %d | 17 %d | 18 %d | 19 %d | 20 %d | >=21 %d  (min %.2f max %.2f)", ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7], ch[9] + ch[8], mn, mx); memset(ch, 0, sizeof ch); mn = 1e9; mx = 0; }
         }
+#if TARGET_OS_SIMULATOR
+        [cmd presentDrawable:dr];   // (no timed present in the iOS Simulator)
+#else
         if (pace_s > 0 && interval) [cmd presentDrawable:dr afterMinimumDuration:pace_s];
         else [cmd presentDrawable:dr];
+#endif
     }
     commit_cmd();
     if (++dbg[6] % 120 == 0) rt_log("[mtl] last 120 frames: draws %d, no encoder %d, no pipeline %d, passes %d, clears %d+%d, loads skipped %d; textures live %d (made %d, freed %d)",
@@ -640,6 +744,7 @@ static void present_impl(int interval) {
         static double t0; static int on = -1; if (on < 0) on = getenv("RT_METAL_PERF") != NULL;
         if (on && dbg[6] % 120 == 0) {
             double now = now_ms(), pso, dw; int pson; mtlr_frame_stats(&pso, &pson, &dw);
+            if (getenv("RT_GPU_SPLIT")) { double a = mtlr_gpu_tag_ms(0), b = mtlr_gpu_tag_ms(1), c = mtlr_gpu_tag_ms(2); rt_log("[perf] gpu split: scene %.2f, motion %.2f, MetalFX %.2f ms/frame", a / 120, b / 120, c / 120); }
             rt_log("[perf] %.2f ms/frame (%.1f fps), gpu %.2f ms/frame, drawable wait %.2f ms/frame, pso %d (%.1f ms)",
                    t0 ? (now - t0) / 120 : 0, t0 ? 120000.0 / (now - t0) : 0, mtlr_gpu_ms() / 120, dw / 120, pson, pso);
             t0 = now;
@@ -650,14 +755,21 @@ static void present_impl(int interval) {
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
 static uint64_t committed_seq, completed_seq;
 static pthread_mutex_t gpu_mu = PTHREAD_MUTEX_INITIALIZER; static double gpu_ms;   // GPU time of completed command buffers
+static double gpu_frame_acc, gpu_frame_ema;   // GPU time per frame (smoothed), for the object motion budget
+static int gpu_tag; static double gpu_tag_ms[4];   // RT_GPU_SPLIT: GPU time by part of the frame (0 scene, 1 motion, 2 MetalFX)
+double mtlr_gpu_tag_ms(int i) { pthread_mutex_lock(&gpu_mu); double g = gpu_tag_ms[i]; gpu_tag_ms[i] = 0; pthread_mutex_unlock(&gpu_mu); return g; }
+static void gpu_frame_tick(void) {
+    pthread_mutex_lock(&gpu_mu); double g = gpu_frame_acc; gpu_frame_acc = 0; pthread_mutex_unlock(&gpu_mu);
+    gpu_frame_ema = gpu_frame_ema ? gpu_frame_ema * 0.95 + g * 0.05 : g;
+}
 double mtlr_gpu_ms(void) { pthread_mutex_lock(&gpu_mu); double g = gpu_ms; gpu_ms = 0; pthread_mutex_unlock(&gpu_mu); return g; }
 static void commit_cmd(void) {
     if (!cmd) return;
     end_encoder();
-    uint64_t seq = ++committed_seq;
+    uint64_t seq = ++committed_seq; int tag = gpu_tag;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
         if (b.status == MTLCommandBufferStatusError) { static int ne; if (ne++ < 20) rt_log("[mtl] GPU error (cmd %llu): %s", (unsigned long long)seq, b.error.localizedDescription.UTF8String); }
-        double g = (b.GPUEndTime - b.GPUStartTime) * 1e3; if (g > 0) { pthread_mutex_lock(&gpu_mu); gpu_ms += g; pthread_mutex_unlock(&gpu_mu); }
+        double g = (b.GPUEndTime - b.GPUStartTime) * 1e3; if (g > 0) { pthread_mutex_lock(&gpu_mu); gpu_ms += g; gpu_tag_ms[tag & 3] += g; gpu_frame_acc += g; pthread_mutex_unlock(&gpu_mu); }
         uint64_t c = __atomic_load_n(&completed_seq, __ATOMIC_ACQUIRE);
         while (c < seq && !__atomic_compare_exchange_n(&completed_seq, &c, seq, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     }];
@@ -1027,6 +1139,76 @@ static void pso_prefetch(const PsoKey *k) {
 void mtlr_lookahead_begin(void) { dry_saved = st; dry = 1; dry_n = 0; }
 int mtlr_lookahead_end(void) { st = dry_saved; dry = 0; return dry_n; }
 
+// pixel shaders that write depth (oDepth): their passes need the depth attached even when the draw's own depth
+// state doesn't test or write it (Metal refuses the pipeline otherwise). Learned when Metal refuses one.
+static uint32_t zps[256]; static int nzps;
+static int ps_writes_depth(uint32_t ps) { for (int i = 0; i < nzps; i++) if (zps[i] == ps) return 1; return 0; }
+static id<MTLFunction> ps_without_depth(uint32_t ps, int alpha) {   // from its cached source, depth output removed
+    static NSMutableDictionary<NSString *, id> *done; if (!done) done = [NSMutableDictionary new];
+    NSString *key = [NSString stringWithFormat:@"%08x/%d", ps, alpha];
+    id have = done[key]; if (have) return [have isKindOfClass:NSNull.class] ? nil : have;
+    done[key] = [NSNull null];
+    char path[1200]; snprintf(path, sizeof path, "%s/shader_cache_v2/ps_%08x.metal", rt_data_dir, ps);
+    NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
+    if (!src) { rt_log("[mtl] ps_%08x: no cached source for a variant without depth output", ps); return nil; }
+    NSMutableArray *keep = [NSMutableArray new];
+    for (NSString *line in [src componentsSeparatedByString:@"\n"]) {
+        if ([line containsString:@"[[depth("] || [line containsString:@"out.gl_FragDepth ="]) continue;
+        [keep addObject:line];
+    }
+    NSError *e = nil;
+    id<MTLLibrary> l = [dev newLibraryWithSource:[keep componentsJoinedByString:@"\n"] options:[MTLCompileOptions new] error:&e];
+    NSString *fn = [NSString stringWithFormat:@"ps_%08x", ps];
+    id<MTLFunction> f = nil;
+    if (l) {
+        id<MTLFunction> base = [l newFunctionWithName:fn];
+        if (base && base.functionConstantsDictionary.count) {
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = alpha != 0;
+            [cv setConstantValue:&on type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
+            f = [l newFunctionWithName:fn constantValues:cv error:&e];
+        } else f = base;
+    }
+    if (!f) { rt_log("[mtl] ps_%08x without depth output: %s", ps, e.localizedDescription.UTF8String); return nil; }
+    rt_log("[mtl] ps_%08x: variant without depth output", ps);
+    done[key] = f; return f;
+}
+// D3D9 lets a pixel shader read inputs its vertex shader never writes (they read as 0); Metal refuses such a
+// pipeline. From the cached source: the fragment inputs at the given user(locnN) locations removed, their reads 0.
+static id<MTLFunction> ps_without_inputs(uint32_t ps, int alpha, NSArray<NSString *> *locs) {
+    static NSMutableDictionary<NSString *, id> *done; if (!done) done = [NSMutableDictionary new];
+    NSString *key = [NSString stringWithFormat:@"%08x/%d/%@", ps, alpha, [locs componentsJoinedByString:@","]];
+    id have = done[key]; if (have) return [have isKindOfClass:NSNull.class] ? nil : have;
+    done[key] = [NSNull null];
+    char path[1200]; snprintf(path, sizeof path, "%s/shader_cache_v2/ps_%08x.metal", rt_data_dir, ps);
+    NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
+    if (!src) { rt_log("[mtl] ps_%08x: no cached source for a variant without unwritten inputs", ps); return nil; }
+    NSMutableArray<NSString *> *names = [NSMutableArray new], *keep = [NSMutableArray new];
+    for (NSString *line in [src componentsSeparatedByString:@"\n"]) {
+        BOOL drop = NO;
+        for (NSString *loc in locs) if ([line containsString:[NSString stringWithFormat:@"[[user(%@)", loc]]) {
+            NSArray *w = [[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] componentsSeparatedByString:@" "];
+            if (w.count >= 2) { [names addObject:w[1]]; [keep addObject:[NSString stringWithFormat:@"    // %@ (not written by the vertex shader)", w[1]]]; drop = YES; }
+        }
+        if (!drop) [keep addObject:line];
+    }
+    NSString *out = [keep componentsJoinedByString:@"\n"];
+    for (NSString *n in names) out = [out stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"in.%@", n] withString:@"float4(0.0)"];
+    NSError *e = nil;
+    id<MTLLibrary> l = [dev newLibraryWithSource:out options:[MTLCompileOptions new] error:&e];
+    NSString *fn = [NSString stringWithFormat:@"ps_%08x", ps];
+    id<MTLFunction> f = nil;
+    if (l) {
+        id<MTLFunction> base = [l newFunctionWithName:fn];
+        if (base && base.functionConstantsDictionary.count) {
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = alpha != 0;
+            [cv setConstantValue:&on type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
+            f = [l newFunctionWithName:fn constantValues:cv error:&e];
+        } else f = base;
+    }
+    if (!f) { rt_log("[mtl] ps_%08x without inputs %s: %s", ps, [locs componentsJoinedByString:@","].UTF8String, e.localizedDescription.UTF8String); return nil; }
+    rt_log("[mtl] ps_%08x: variant reading 0 for inputs %s (not written by the vertex shader)", ps, [locs componentsJoinedByString:@","].UTF8String);
+    done[key] = f; return f;
+}
 static id<MTLRenderPipelineState> pipeline(const PsoKey *k) {
     uint64_t h = fnv(k, sizeof *k);
     pthread_mutex_lock(&pso_mu);
@@ -1048,7 +1230,32 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *k) {
     if (!d) return nil;
     NSError *err = nil;
     p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
-    if (!p) { rt_log("[mtl] pipeline %08x/%08x: %s", k->vs, k->ps, err.localizedDescription.UTF8String); return nil; }
+    if (!p && !st.ds.depth_write && [err.localizedDescription containsString:@"writes to depth"]) {
+        // Metal refuses some pipelines whose fragment writes depth (always multisampled ones, and single-sampled
+        // ones too once MSAA has been on): a draw with depth writes off gets nothing from that output anyway, so it
+        // runs a variant without it (a full-screen backdrop shader here)
+        id<MTLFunction> f = ps_without_depth(k->ps, k->alpha_test);
+        if (f) { d.fragmentFunction = f; err = nil; p = [dev newRenderPipelineStateWithDescriptor:d error:&err]; }
+    }
+    if (!p && [err.localizedDescription containsString:@"not written by vertex shader"]) {
+        NSString *m = err.localizedDescription; NSRange a = [m rangeOfString:@"`"], b = a.location == NSNotFound ? a : [m rangeOfString:@"`" options:0 range:NSMakeRange(a.location + 1, m.length - a.location - 1)];
+        if (b.location != NSNotFound) {
+            NSMutableArray *locs = [NSMutableArray new];
+            for (NSString *t in [[m substringWithRange:NSMakeRange(a.location + 1, b.location - a.location - 1)] componentsSeparatedByString:@","]) {
+                NSString *x = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if ([x hasPrefix:@"user("] && [x hasSuffix:@")"]) [locs addObject:[x substringWithRange:NSMakeRange(5, x.length - 6)]];
+            }
+            id<MTLFunction> f = locs.count ? ps_without_inputs(k->ps, k->alpha_test, locs) : nil;
+            if (f) { d.fragmentFunction = f; err = nil; p = [dev newRenderPipelineStateWithDescriptor:d error:&err]; }
+        }
+    }
+    if (!p) {
+        if (!k->depth && [err.localizedDescription containsString:@"writes to depth"] && !ps_writes_depth(k->ps) && nzps < 256) {
+            zps[nzps++] = k->ps; rt_log("[mtl] ps_%08x writes depth: its passes get the depth buffer from now on", k->ps); return nil; }
+        rt_log("[mtl] pipeline %08x/%08x (depth %u samples %u | desc depth %lu stencil %lu raster %lu c0 %lu frag %s): %s", k->vs, k->ps, k->depth, k->samples,
+               (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat, (unsigned long)d.rasterSampleCount, (unsigned long)d.colorAttachments[0].pixelFormat,
+               d.fragmentFunction.name.UTF8String, err.localizedDescription.UTF8String);
+        return nil; }
     pthread_mutex_lock(&pso_mu);
     id<MTLRenderPipelineState> q = (__bridge id<MTLRenderPipelineState>)map_get(&pso_map, k, sizeof *k, h);
     if (q) p = q; else map_put(&pso_map, k, sizeof *k, h, (__bridge_retained void *)p);
@@ -1416,6 +1623,35 @@ static void begin_pass(int clear, const float color[4], float depth, uint8_t ste
         static int n; if (n++ < 3) { Tex *cx = tget(st.color[0].tex); rt_log("[mtl] no attachments: color0 %u (%s) depth %u", st.color[0].tex, cx ? (cx->tex ? "live" : "destroyed") : "none", st.depth.tex); }
         return;
     }
+    enc_samples = 1;
+    if (msaa_n > 1) {   // every attachment marked (level 0, no sRGB view): draw into the multisampled twins
+        int ok = 1, any = 0;
+        for (int i = 0; i < 4; i++) { if (!p.colorAttachments[i].texture) continue; Tex *x = tget(st.color[i].tex);
+            if (!x || !x->ms_ok || st.color[i].level || st.color[i].face || p.colorAttachments[i].texture != x->tex) ok = 0; else any = 1; }
+        if (dx) { if (!dx->ms_ok || st.depth.level) ok = 0; else any = 1; }
+        if (ok && any) {
+            for (int i = 0; i < 4; i++) { if (!p.colorAttachments[i].texture) continue; Tex *x = tget(st.color[i].tex);
+                id<MTLTexture> m = msaa_twin(x); if (!m) { ok = 0; break; } }
+            if (dx && !msaa_twin(dx)) ok = 0;
+        }
+        if (ok && any) {
+            for (int i = 0; i < 4; i++) { MTLRenderPassColorAttachmentDescriptor *c = p.colorAttachments[i]; if (!c.texture) continue;
+                Tex *x = tget(st.color[i].tex);
+                c.resolveTexture = x->tex; c.texture = x->ms;
+                c.storeAction = c.storeAction == MTLStoreActionDontCare ? MTLStoreActionDontCare : MTLStoreActionStoreAndMultisampleResolve; }
+            if (dx) {
+                MTLRenderPassDepthAttachmentDescriptor *d = p.depthAttachment;
+                d.texture = dx->ms; d.level = 0;
+                if (d.storeAction != MTLStoreActionDontCare) { d.resolveTexture = dx->tex; d.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0; d.storeAction = MTLStoreActionStoreAndMultisampleResolve; }
+                if (p.stencilAttachment.texture) {
+                    MTLRenderPassStencilAttachmentDescriptor *sd = p.stencilAttachment;
+                    sd.texture = dx->ms; sd.level = 0;
+                    if (sd.storeAction != MTLStoreActionDontCare) { sd.resolveTexture = dx->tex; sd.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0; sd.storeAction = MTLStoreActionStoreAndMultisampleResolve; }
+                }
+            }
+            enc_samples = msaa_n;
+        }
+    }
     if (pass_log) {
         if (!pass_cs) {
             id<MTLCounterSet> ts = nil;
@@ -1441,6 +1677,7 @@ static void begin_pass(int clear, const float color[4], float depth, uint8_t ste
         uint32_t dfmt = dx ? (uint32_t)dx->tex.pixelFormat : 0;
         target_size(&w, &h);
         int samples = 1; { Tex *a = tget(st.color[0].tex) ? tget(st.color[0].tex) : dx; if (a) samples = a->d.samples; }
+        if (enc_samples > 1) samples = enc_samples;
         for (int j = 0; j < npend; ) {
             Pend *q = &pend[j]; int hit = 0; uint8_t cm = 0;
             for (int i = 0; i < 4; i++) if (p.colorAttachments[i].texture && pend_match(q, st.color[i].tex, st.color[i].level, st.color[i].face, 0)) { cm |= (uint8_t)(1 << i); hit = 1; }
@@ -1493,7 +1730,7 @@ static int prepare_draw(void) {
         if (x) { k.color[i] = (uint32_t)target_view(&st.color[i], x).pixelFormat; k.blend[i] = st.blend[i]; k.samples = x->d.samples; }
     }
     Tex *dx = tget(st.depth.tex);
-    int need_depth = st.ds.depth_test || st.ds.depth_write || st.ds.stencil;
+    int need_depth = st.ds.depth_test || st.ds.depth_write || st.ds.stencil || (st.depth.tex && ps_writes_depth(st.ps));
     for (int j = 0; j < layouts[k.layout].n; j++) {   // only the streams the layout reads (as mtlr_speculate keys them)
         int s = layouts[k.layout].e[j].stream;
         if (s < 15) { k.strides[s] = st.streams[s].addr && st.streams[s].stride; k.rates[s] = (uint8_t)st.streams[s].rate; }
@@ -1510,6 +1747,7 @@ static int prepare_draw(void) {
     if (!enc) { dbg[1]++; return 0; }
     if (!enc_has_depth) dx = NULL;
     if (dx) { k.depth = (uint32_t)dx->tex.pixelFormat; k.samples = dx->d.samples; }
+    if (enc_samples > 1) k.samples = (uint8_t)enc_samples;   // drawing into multisampled twins (MSAA)
     if (need_depth) pass_needed_depth = 1;
     if (need_depth && dx && pass_dtrack) {
         float x0 = (float)(st.vp.originX - 0.5), y0 = (float)(st.vp.originY - 0.5), x1 = x0 + (float)st.vp.width, y1 = y0 + (float)st.vp.height;
@@ -1518,7 +1756,8 @@ static int prepare_draw(void) {
         pass_ddraw(x0, y0, x1, y1);
     }
     id<MTLRenderPipelineState> p = pipeline(&k);
-    if (!p) { dbg[2]++; return 0; }
+    if (!p) { dbg[2]++;
+        return 0; }
     dbg[0]++;
     if (pass_log) { pass_draws++; if (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) pass_depth_used = 1; }
     [enc setRenderPipelineState:p];
@@ -1596,12 +1835,16 @@ static int prepare_draw(void) {
     }
     return 1;
 }
+static void mv_take(int indexed, int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst);
+static int mv_next;
 void mtlr_draw(int prim, uint32_t first, uint32_t count, uint32_t inst) {
+    if (mv_next) mv_take(0, prim, first, count, 0, inst);
     draw_first = first; draw_count = count; draw_indexed = 0;
     if (!count || !prepare_draw()) return;
     [enc drawPrimitives:(MTLPrimitiveType)prim vertexStart:first vertexCount:count instanceCount:inst ? inst : 1];
 }
 void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst) {
+    if (mv_next) mv_take(1, prim, first, count, base, inst);
     draw_indexed = 1;
     if (!count || !st.index_addr || !prepare_draw()) return;
     [enc drawIndexedPrimitives:(MTLPrimitiveType)prim indexCount:count indexType:st.index_bytes == 4 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -1615,6 +1858,7 @@ static id<MTLRenderPipelineState> clear_pso_for(void) {
     for (int i = 0; i < 4; i++) { Tex *x = tget(st.color[i].tex); key[i] = x ? (uint32_t)target_view(&st.color[i], x).pixelFormat : 0; }
     Tex *dx = tget(st.depth.tex); key[4] = dx ? (uint32_t)dx->tex.pixelFormat : 0;
     Tex *any = tget(st.color[0].tex) ? tget(st.color[0].tex) : dx; key[5] = any ? any->d.samples : 1;
+    if (enc && enc_samples > 1) key[5] = (uint32_t)enc_samples;
     uint64_t h = fnv(key, sizeof key);
     id<MTLRenderPipelineState> p = (__bridge id<MTLRenderPipelineState>)map_get(&m, key, sizeof key, h);
     if (p) return p;
@@ -1828,5 +2072,304 @@ void mtlr_tex_download(MtlTex h, int face, int level, void *dst, uint32_t pitch)
               toBuffer:b destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * rows];
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
     memcpy(dst, b.contents, pitch * rows);
+    }
+}
+
+// ---------------- object motion vectors (for MetalFX) ----------------
+// Draws of moving objects (the caller says which: mtlr_mv_next before the draw, with the constants the vertex shader
+// had last frame) are recorded and, at the upscale, drawn again into the motion texture over the camera's motion: a
+// wrapper of the game's own vertex shader runs it with this and last frame's constants and the fragment writes the
+// difference. Depth-tested (no write) against the scene depth, so only the visible surface of each object writes.
+typedef struct {
+    uint32_t vs, ps, layout; Stream streams[16]; uint32_t index_addr; int index_bytes, indexed, prim;
+    uint32_t first, count, inst; int32_t base;
+    MTLViewport vp; MTLScissorRect sc; uint8_t cull, ccw;
+    int iconsts[16][4]; uint32_t bconsts;
+    float cur[256 * 4], prev[256 * 4];
+} MvRec;
+static MvRec *mv_recs; static int mv_n, mv_cap;
+static float mv_prev_buf[256 * 4];
+static NSMutableDictionary<NSNumber *, id> *mv_fns;   // vs hash -> id<MTLFunction> pair (NSArray vs, ps), or NSNull (failed / pending)
+static pthread_mutex_t mv_mu = PTHREAD_MUTEX_INITIALIZER;
+static Map mv_psos;
+static id mv_fn_get(uint32_t vs) { pthread_mutex_lock(&mv_mu); id f = mv_fns[@(vs)]; pthread_mutex_unlock(&mv_mu); return f; }
+// the vertex shader's MSL with its entry point turned into a plain function, plus the motion entry points
+static NSString *mv_wrap(const char *msl, const char *name) {
+    NSString *src = @(msl);
+    NSString *hdr = [NSString stringWithFormat:@"vertex %s_out %s(", name, name];
+    NSRange r = [src rangeOfString:hdr];
+    if (r.location == NSNotFound) return nil;
+    NSUInteger p0 = r.location + r.length, i = p0; int depth = 0;   // the parameter list: to the matching ')'
+    for (; i < src.length; i++) { unichar c = [src characterAtIndex:i]; if (c == '(' || c == '[') depth++; else if (c == ')' || c == ']') { if (!depth) break; depth--; } }
+    if (i >= src.length) return nil;
+    NSString *plist = [src substringWithRange:NSMakeRange(p0, i - p0)];
+    NSMutableArray *params = [NSMutableArray new]; { NSUInteger a = 0; int d = 0;
+        for (NSUInteger j = 0; j <= plist.length; j++) { unichar c = j < plist.length ? [plist characterAtIndex:j] : ',';
+            if (c == '(' || c == '[') d++; else if (c == ')' || c == ']') d--;
+            else if (c == ',' && !d) { [params addObject:[[plist substringWithRange:NSMakeRange(a, j - a)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]]; a = j + 1; } } }
+    NSMutableArray *plain = [NSMutableArray new], *names = [NSMutableArray new], *names_prev = [NSMutableArray new];
+    for (NSString *q in params) {
+        NSRange at = [q rangeOfString:@"[["];
+        NSString *decl = at.location == NSNotFound ? q : [[q substringToIndex:at.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSRange sp = [decl rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@" &*"] options:NSBackwardsSearch];
+        if (sp.location == NSNotFound) return nil;
+        NSString *nm = [decl substringFromIndex:sp.location + 1];
+        [plain addObject:decl]; [names addObject:nm];
+        [names_prev addObject:[decl hasPrefix:@"constant cF_buf"] ? @"rn_prev" : nm];
+    }
+    if (![names_prev containsObject:@"rn_prev"]) return nil;   // no float constants: nothing moves it
+    NSString *body = [NSString stringWithFormat:@"static inline %s_out %s_body(%@)", name, name, [plain componentsJoinedByString:@", "]];
+    NSMutableString *out = [src mutableCopy];
+    [out replaceCharactersInRange:NSMakeRange(r.location, i + 1 - r.location) withString:body];
+    [out appendFormat:@"\nstruct rn_mv_out { float4 pos [[position]]; float4 cur [[user(rnmc)]]; float4 prev [[user(rnmp)]]; };\n"
+        "vertex rn_mv_out %s_mv(%@, constant cF_buf& rn_prev [[buffer(26)]]) {\n"
+        "    %s_out a = %s_body(%@);\n    %s_out b = %s_body(%@);\n"
+        "    rn_mv_out o; o.pos = a.gl_Position; o.cur = a.gl_Position; o.prev = b.gl_Position; return o;\n}\n"
+        "fragment float4 %s_mvps(rn_mv_out i [[stage_in]]) {\n"
+        "    float2 c = i.cur.xy / i.cur.w, p = i.prev.xy / i.prev.w;\n"
+        "    return float4((p - c) * float2(0.5, -0.5), 0, 0);\n}\n",
+        name, plist, name, name, [names componentsJoinedByString:@", "], name, name, [names_prev componentsJoinedByString:@", "], name];
+    return out;
+}
+// make sure the motion functions of this vertex shader exist (built in the background); 1 when ready
+static int mv_fn_ready(uint32_t vs, const uint32_t *tokens, uint32_t ntok) {
+    pthread_mutex_lock(&mv_mu);
+    if (!mv_fns) mv_fns = [NSMutableDictionary new];
+    id f = mv_fns[@(vs)];
+    if (!f) mv_fns[@(vs)] = [NSNull null];
+    pthread_mutex_unlock(&mv_mu);
+    if (f) return [f isKindOfClass:NSArray.class];
+    if (!tokens) return 0;
+    Sm3ShaderInfo info; char err[256] = "";
+    char *msl = sm3msl_convert(tokens, ntok, &info, err, sizeof err);
+    char name[32]; snprintf(name, sizeof name, "vs_%08x", vs);
+    NSString *src = msl ? mv_wrap(msl, name) : nil;
+    free(msl);
+    if (!src) { static int n; if (n++ < 10) rt_log("[mfx] %s: no motion variant", name); return 0; }
+    NSString *vn = [NSString stringWithFormat:@"%s_mv", name], *pn = [NSString stringWithFormat:@"%s_mvps", name];
+    [dev newLibraryWithSource:src options:[MTLCompileOptions new] completionHandler:^(id<MTLLibrary> l, NSError *e) {
+        id<MTLFunction> v = [l newFunctionWithName:vn], p = [l newFunctionWithName:pn];
+        if (!v || !p) { rt_log("[mfx] %s: motion variant failed to compile: %s", vn.UTF8String, e.localizedDescription.UTF8String); return; }
+        pthread_mutex_lock(&mv_mu); mv_fns[@(vs)] = @[v, p]; pthread_mutex_unlock(&mv_mu);
+    }];
+    return 0;
+}
+void mtlr_mv_reset(void) { mv_n = 0; mv_next = 0; }
+void mtlr_mv_next(const float prev[256 * 4], const uint32_t *vs_tokens, uint32_t ntok) {
+    if (!mv_fn_ready(st.vs, vs_tokens, ntok)) return;   // not built yet: this draw keeps the camera's motion
+    memcpy(mv_prev_buf, prev, sizeof mv_prev_buf); mv_next = 1;
+}
+static void mv_take(int indexed, int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst) {
+    mv_next = 0;
+    if (mv_n >= 2048) return;
+    if (mv_n >= mv_cap) { mv_cap = mv_cap ? mv_cap * 2 : 64; mv_recs = realloc(mv_recs, sizeof *mv_recs * (size_t)mv_cap); }
+    MvRec *r = &mv_recs[mv_n++];
+    r->vs = st.vs; r->ps = st.ps; r->layout = st.layout; memcpy(r->streams, st.streams, sizeof r->streams);
+    r->index_addr = st.index_addr; r->index_bytes = st.index_bytes; r->indexed = indexed; r->prim = prim;
+    r->first = first; r->count = count; r->inst = inst; r->base = base;
+    r->vp = st.vp; r->sc = st.sc; r->cull = st.rs.cull; r->ccw = st.rs.ccw_front;
+    memcpy(r->iconsts, st.iconsts[0], sizeof r->iconsts); r->bconsts = st.bconsts[0];
+    memcpy(r->cur, st.consts[0], sizeof r->cur); memcpy(r->prev, mv_prev_buf, sizeof r->prev);
+}
+static void mv_replay(id<MTLTexture> mv, id<MTLTexture> depth) {
+    if (!mv_n) return;
+    // object motion costs a few ms in scenes full of animated meshes (TC3: ~200 draws, 4 ms): when the GPU is over
+    // its frame budget it is skipped (MetalFX then uses the camera's motion for them), so heavy scenes keep 60 fps
+    // instead of dropping frames. Hysteresis on the smoothed GPU time per frame; RT_MFX_OBJ=1 keeps it always on
+    { static int off, force = -1; if (force < 0) force = getenv("RT_MFX_OBJ") ? atoi(getenv("RT_MFX_OBJ")) : -2;
+      if (force == -2) {
+          static double budget; if (!budget) { const char *t = getenv("RT_TARGET_FPS"); budget = 1000.0 / (t && atof(t) > 0 ? atof(t) : 60.0); }
+          double g = gpu_frame_ema;
+          if (!off && g > budget * 1.15) { off = 1; rt_log("[mfx] GPU %.1f ms/frame: object motion off", g); }
+          else if (off && g < budget * 0.85) { off = 0; rt_log("[mfx] GPU %.1f ms/frame: object motion on", g); }
+      } else off = force == 0;
+      if (off) return; }
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = mv; p.colorAttachments[0].loadAction = MTLLoadActionLoad; p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    p.depthAttachment.texture = depth; p.depthAttachment.loadAction = MTLLoadActionLoad; p.depthAttachment.storeAction = MTLStoreActionStore;
+    int has_st = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    if (has_st) { p.stencilAttachment.texture = depth; p.stencilAttachment.loadAction = MTLLoadActionLoad; p.stencilAttachment.storeAction = MTLStoreActionStore; }
+    id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:p];
+    MtlDepthStencil ds = {0}; ds.depth_test = 1; ds.depth_write = 0; ds.depth_func = MTLCompareFunctionLessEqual;
+    [e setDepthStencilState:depth_state(&ds, 1, has_st)];
+    if (!zero_buf) zero_buf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    int drawn = 0;
+    for (int i = 0; i < mv_n; i++) {
+        MvRec *r = &mv_recs[i];
+        id fn = mv_fn_get(r->vs); if (![fn isKindOfClass:NSArray.class]) continue;
+        const Sm3ShaderInfo *vsi = mtlr_shader_info(r->vs); if (!vsi) continue;
+        PsoKey k; memset(&k, 0, sizeof k); k.vs = r->vs; k.ps = r->ps; k.layout = r->layout;
+        for (int j = 0; j < layouts[k.layout].n; j++) { int s = layouts[k.layout].e[j].stream;
+            if (s < 15) { k.strides[s] = r->streams[s].addr && r->streams[s].stride; k.rates[s] = (uint8_t)r->streams[s].rate; } }
+        k.color[0] = (uint32_t)MTLPixelFormatRG16Float; k.depth = (uint32_t)depth.pixelFormat;
+        uint64_t h = fnv(&k, sizeof k);
+        id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&mv_psos, &k, sizeof k, h);
+        if (!pso) {
+            MTLRenderPipelineDescriptor *d = pso_desc(&k);
+            if (!d) continue;
+            d.vertexFunction = ((NSArray *)fn)[0]; d.fragmentFunction = ((NSArray *)fn)[1];
+            for (int c = 1; c < 4; c++) d.colorAttachments[c].pixelFormat = MTLPixelFormatInvalid;
+            d.colorAttachments[0].blendingEnabled = NO; d.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+            NSError *err = nil;
+            pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+            if (!pso) { static int n; if (n++ < 5) rt_log("[mfx] motion pipeline for vs_%08x failed: %s", r->vs, err.localizedDescription.UTF8String); continue; }
+            map_put(&mv_psos, &k, sizeof k, h, (__bridge_retained void *)pso);
+        }
+        [e setRenderPipelineState:pso];
+        [e setCullMode:(MTLCullMode)r->cull]; [e setFrontFacingWinding:r->ccw ? MTLWindingCounterClockwise : MTLWindingClockwise];
+        [e setDepthBias:-2 slopeScale:-1 clamp:0];   // the same surface again: in front of its own depth
+        [e setViewport:r->vp];
+        { MTLScissorRect sc = r->sc; if (sc.x >= depth.width || sc.y >= depth.height) continue;
+          if (sc.x + sc.width > depth.width) sc.width = depth.width - sc.x; if (sc.y + sc.height > depth.height) sc.height = depth.height - sc.y; [e setScissorRect:sc]; }
+        for (int s = 0; s < 15; s++) if (k.strides[s]) [e setVertexBuffer:guest offset:r->streams[s].addr attributeStride:r->streams[s].stride atIndex:s];
+        [e setVertexBuffer:zero_buf offset:0 atIndex:15];
+        float scale[16]; for (int a = 0; a < 16; a++) scale[a] = 1;
+        for (int a = 0; a < vsi->ninputs; a++)
+            for (int j = 0; j < layouts[r->layout].n; j++) { const MtlVertexElement *el = &layouts[r->layout].e[j];
+                if (el->usage == vsi->inputs[a].usage && el->index == vsi->inputs[a].index && vsi->inputs[a].reg < 16) { bound_format(el->format, &scale[vsi->inputs[a].reg]); break; } }
+        [e setVertexBytes:scale length:sizeof scale atIndex:SM3_ATTR_SCALE_BUFFER];
+        id<MTLBuffer> ring = rings[ring_frame];
+        uint32_t oc = ring_put(r->cur, sizeof r->cur), op = ring_put(r->prev, sizeof r->prev);
+        [e setVertexBuffer:ring offset:oc atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+        [e setVertexBuffer:ring offset:op atIndex:26];
+        [e setVertexBytes:r->iconsts length:sizeof r->iconsts atIndex:SM3_BUFFER_BASE + SM3_CBV_INT];
+        uint32_t b[16]; for (int a = 0; a < 16; a++) b[a] = (r->bconsts >> a) & 1;
+        [e setVertexBytes:b length:sizeof b atIndex:SM3_BUFFER_BASE + SM3_CBV_BOOL];
+        Sm3ClipPlanes cp = {0}; [e setVertexBytes:&cp length:sizeof cp atIndex:SM3_BUFFER_BASE + SM3_CBV_CLIP_PLANES];
+        Sm3PointArgs pa = {0, 1, 1, 64}; [e setVertexBytes:&pa length:sizeof pa atIndex:SM3_BUFFER_BASE + SM3_CBV_POINT_ARGS];
+        Sm3SamplerState ss[16]; memset(ss, 0, sizeof ss); for (int t = 0; t < 16; t++) ss[t].is_null = 1;
+        [e setVertexBytes:ss length:sizeof ss atIndex:SM3_BUFFER_BASE + SM3_CBV_SAMPLER_STATE];
+        if (r->indexed)
+            [e drawIndexedPrimitives:(MTLPrimitiveType)r->prim indexCount:r->count indexType:r->index_bytes == 4 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                         indexBuffer:guest indexBufferOffset:r->index_addr + r->first * (uint32_t)r->index_bytes instanceCount:r->inst ? r->inst : 1
+                          baseVertex:r->base baseInstance:0];
+        else [e drawPrimitives:(MTLPrimitiveType)r->prim vertexStart:r->first vertexCount:r->count instanceCount:r->inst ? r->inst : 1];
+        drawn++;
+    }
+    [e endEncoding];
+    static int frames; if (frames++ % 600 == 0) rt_log("[mfx] object motion: %d of %d moving draws", drawn, mv_n);
+}
+
+// ---------------- MetalFX temporal anti-aliasing / upscaling ----------------
+// The scene is rendered jittered (the caller moves the viewport by the jitter for the scene's draws) at the render
+// scale; mtlr_mfx_upscale then builds camera motion vectors from the scene depth and the current and previous
+// frame's view-projection, and runs the MetalFX temporal scaler into a full-size output texture.
+void mtlr_set_mfx(int on) { mfx_mode = on ? 1 : 0; }
+int mtlr_mfx_on(void) { return mfx_mode; }
+static id<MTLComputePipelineState> mfx_mv_pso;
+#ifdef RT_HAS_METALFX
+static id<MTLFXTemporalScaler> mfx_scaler;
+#endif
+static uint32_t mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h; static MTLPixelFormat mfx_dfmt, mfx_cfmt;
+static MtlTex mfx_out, mfx_mv;
+static float jsign = 1;   // MetalFX jitter offset = jsign * the viewport jitter (measured: +1 is steady and sharp)
+void mtlr_mfx_jsign(float s) { if (s != 0) jsign = s; }
+static float mvsign = 1;   // testing: motion vector scale sign
+void mtlr_mfx_mvsign(float s) { if (s != 0) mvsign = s; }
+static int mfx_failed;
+int mtlr_mfx_supported(void) {
+#ifdef RT_HAS_METALFX
+    if (@available(macOS 13.0, *)) { id<MTLDevice> d = dev ? dev : MTLCreateSystemDefaultDevice(); return d && [MTLFXTemporalScalerDescriptor supportsDevice:d]; }
+#endif
+    return 0;   // (no MetalFX in the iOS Simulator's SDK)
+}
+static const char *mfx_mv_src =
+    "#include <metal_stdlib>\n using namespace metal;\n"
+    "struct C { float4x4 inv_cur, prev; float2 jitter; uint2 size; };\n"
+    "kernel void mfx_mv(depth2d<float, access::read> dep [[texture(0)]], texture2d<float, access::write> mv [[texture(1)]],\n"
+    "                   constant C &c [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    if (g.x >= c.size.x || g.y >= c.size.y) return;\n"
+    "    float d = dep.read(g);\n"
+    "    float2 uv = (float2(g) + 0.5 - c.jitter) / float2(c.size);\n"   // where this pixel is without the jitter
+    "    float4 w = c.inv_cur * float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1);\n"
+    "    float4 p = c.prev * (w / w.w);\n"
+    "    float2 puv = float2(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5);\n"
+    "    mv.write(float4(p.w > 0 ? puv - uv : float2(0), 0, 0), g);\n"   // to the previous frame, in UV units
+    "}\n";
+static void mv_replay(id<MTLTexture> mv, id<MTLTexture> depth);
+static int mv_debug;   // testing: show the motion vectors instead of the image
+void mtlr_mfx_debug(int on) { mv_debug = on; }
+static id<MTLComputePipelineState> mv_dbg_pso;
+MtlTex mtlr_mfx_upscale(MtlTex color, MtlTex depth, uint32_t out_w, uint32_t out_h, float jx, float jy,
+                        const float inv_cur[16], const float prev[16], int reset) {
+    @autoreleasepool {
+    if (mfx_failed || !active) return 0;
+    Tex *c = tget(color), *d = tget(depth);
+    if (!c || !c->tex || !d || !d->tex) return 0;
+    uint32_t iw = (uint32_t)c->tex.width, ih = (uint32_t)c->tex.height;
+    if (d->tex.width != iw || d->tex.height != ih || iw > out_w || ih > out_h) return 0;
+#ifdef RT_HAS_METALFX
+    if (@available(macOS 13.0, *)) {
+        if (!mfx_mv_pso) {
+            NSError *err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:@(mfx_mv_src) options:nil error:&err];
+            id<MTLFunction> f = [lib newFunctionWithName:@"mfx_mv"];
+            if (f) mfx_mv_pso = [dev newComputePipelineStateWithFunction:f error:&err];
+            if (!mfx_mv_pso) { rt_log("[mfx] motion-vector kernel failed: %s", err.localizedDescription.UTF8String); mfx_failed = 1; return 0; }
+        }
+        if (!mfx_scaler || iw != mfx_in_w || ih != mfx_in_h || out_w != mfx_out_w || out_h != mfx_out_h ||
+            d->tex.pixelFormat != mfx_dfmt || c->tex.pixelFormat != mfx_cfmt) {
+            MTLFXTemporalScalerDescriptor *sd = [MTLFXTemporalScalerDescriptor new];
+            sd.colorTextureFormat = c->tex.pixelFormat; sd.depthTextureFormat = d->tex.pixelFormat;
+            sd.motionTextureFormat = MTLPixelFormatRG16Float; sd.outputTextureFormat = MTLPixelFormatRGBA16Float;
+            sd.inputWidth = iw; sd.inputHeight = ih; sd.outputWidth = out_w; sd.outputHeight = out_h;
+            sd.autoExposureEnabled = YES;   // HDR scene color
+            mfx_scaler = [sd newTemporalScalerWithDevice:dev];
+            if (!mfx_scaler) { rt_log("[mfx] temporal scaler %ux%u -> %ux%u not supported", iw, ih, out_w, out_h); mfx_failed = 1; return 0; }
+            if (mfx_out) mtlr_tex_destroy(mfx_out);
+            if (mfx_mv) mtlr_tex_destroy(mfx_mv);
+            MtlTexDesc od = {MTLR_TEX_2D, 1, 1, MTLR_USE_SAMPLE | MTLR_USE_TARGET | MTLR_USE_WRITE, 0, (uint32_t)MTLPixelFormatRGBA16Float, out_w, out_h, 1};
+            mfx_out = mtlr_tex_create(&od);
+            MtlTexDesc md = {MTLR_TEX_2D, 1, 1, MTLR_USE_SAMPLE | MTLR_USE_TARGET | MTLR_USE_WRITE, 0, (uint32_t)MTLPixelFormatRG16Float, iw, ih, 1};
+            mfx_mv = mtlr_tex_create(&md);
+            mfx_in_w = iw; mfx_in_h = ih; mfx_out_w = out_w; mfx_out_h = out_h; mfx_dfmt = d->tex.pixelFormat; mfx_cfmt = c->tex.pixelFormat;
+            reset = 1;
+            rt_log("[mfx] temporal scaler %ux%u -> %ux%u (color %lu depth %lu)", iw, ih, out_w, out_h, (unsigned long)mfx_cfmt, (unsigned long)mfx_dfmt);
+        }
+        Tex *o = tget(mfx_out), *m = tget(mfx_mv);
+        if (!o || !m) return 0;
+        pend_flush(color); pend_flush(depth); scr_read(depth);
+        static int split = -1; if (split < 0) split = getenv("RT_GPU_SPLIT") != NULL;
+        if (split) { commit_cmd(); gpu_tag = 1; }
+        ensure_cmd(); end_encoder(); flush_uploads(cmd);
+        struct { float inv_cur[16], prev[16]; float jitter[2]; uint32_t size[2]; } cb;
+        memcpy(cb.inv_cur, inv_cur, 64); memcpy(cb.prev, prev, 64);
+        cb.jitter[0] = jx; cb.jitter[1] = jy; cb.size[0] = iw; cb.size[1] = ih;
+        id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+        [e setComputePipelineState:mfx_mv_pso];
+        [e setTexture:d->tex atIndex:0]; [e setTexture:m->tex atIndex:1];
+        [e setBytes:&cb length:sizeof cb atIndex:0];
+        [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [e endEncoding];
+        mv_replay(m->tex, d->tex);   // moving objects: their own motion over the camera's
+        if (split) { commit_cmd(); gpu_tag = 2; ensure_cmd(); }
+        mfx_scaler.colorTexture = c->tex; mfx_scaler.depthTexture = d->tex; mfx_scaler.motionTexture = m->tex; mfx_scaler.outputTexture = o->tex;
+        mfx_scaler.inputContentWidth = iw; mfx_scaler.inputContentHeight = ih;
+        mfx_scaler.jitterOffsetX = jsign * jx; mfx_scaler.jitterOffsetY = jsign * jy;
+        mfx_scaler.motionVectorScaleX = mvsign * (float)iw; mfx_scaler.motionVectorScaleY = mvsign * (float)ih;
+        mfx_scaler.depthReversed = NO;
+        mfx_scaler.reset = reset ? YES : NO;
+        [mfx_scaler encodeToCommandBuffer:cmd];
+        if (mv_debug) {   // the motion vectors, x100, over the output (red/green: x/y, absolute)
+            if (!mv_dbg_pso) {
+                id<MTLLibrary> l = [dev newLibraryWithSource:@"#include <metal_stdlib>\n using namespace metal;\n"
+                    "kernel void k(texture2d<float, access::read> mv [[texture(0)]], texture2d<float, access::write> o [[texture(1)]], uint2 g [[thread_position_in_grid]]) {"
+                    " if (g.x >= o.get_width() || g.y >= o.get_height()) return;"
+                    " uint2 s = uint2(float2(g) * float2(mv.get_width(), mv.get_height()) / float2(o.get_width(), o.get_height()));"
+                    " float2 v = mv.read(s).xy; o.write(float4(abs(v) * 100.0, 0.05, 1), g); }" options:nil error:nil];
+                id<MTLFunction> f = [l newFunctionWithName:@"k"]; if (f) mv_dbg_pso = [dev newComputePipelineStateWithFunction:f error:nil];
+            }
+            if (mv_dbg_pso) {
+                id<MTLComputeCommandEncoder> e2 = [cmd computeCommandEncoder];
+                [e2 setComputePipelineState:mv_dbg_pso]; [e2 setTexture:m->tex atIndex:0]; [e2 setTexture:o->tex atIndex:1];
+                [e2 dispatchThreads:MTLSizeMake(out_w, out_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)]; [e2 endEncoding];
+            }
+        }
+        mv_n = 0;
+        if (split) { commit_cmd(); gpu_tag = 0; ensure_cmd(); }
+        return mfx_out;
+    }
+#endif
+    return 0;
     }
 }

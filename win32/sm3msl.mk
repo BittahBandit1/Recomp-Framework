@@ -14,16 +14,29 @@ SM3MSL        = $(BUILD)/sm3msl
 SHADER_OUT   ?= $(BUILD)/shaders
 SM3_SPVC_LIBS = $(SM3_SPVC_OUT)/libspirv-cross-msl.a $(SM3_SPVC_OUT)/libspirv-cross-glsl.a $(SM3_SPVC_OUT)/libspirv-cross-core.a
 
-$(SM3_DXBC_OUT)/libdxbc_spv.a:
+ifneq ($(filter ios iossim,$(PLATFORM)),)
+# cross builds for the runtime's converter library (iPhoneOS SDK)
+SM3_MESON_CROSS = --cross-file $(abspath $(BUILD))/ios-cross.ini
+SM3_CMAKE_PLAT  = -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$(IOS_MIN) -DCMAKE_OSX_SYSROOT=$(IOS_SDK)
+$(BUILD)/ios-cross.ini:
+	@mkdir -p $(BUILD)
+	printf "[binaries]\nc = ['xcrun', '-sdk', '$(IOS_SDK_NAME)', 'clang']\ncpp = ['xcrun', '-sdk', '$(IOS_SDK_NAME)', 'clang++']\nar = 'ar'\nstrip = 'strip'\n[built-in options]\nc_args = ['-arch', 'arm64', '$(MINFLAG)']\ncpp_args = ['-arch', 'arm64', '$(MINFLAG)']\nc_link_args = ['-arch', 'arm64', '$(MINFLAG)']\ncpp_link_args = ['-arch', 'arm64', '$(MINFLAG)']\n[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n" > $@
+SM3_CROSS_DEP = $(BUILD)/ios-cross.ini
+else
+SM3_MESON_CROSS =
+SM3_CMAKE_PLAT  =
+SM3_CROSS_DEP   =
+endif
+$(SM3_DXBC_OUT)/libdxbc_spv.a: $(SM3_CROSS_DEP)
 	@test -f $(SM3_DXBC_SRC)/meson.build || git -C $(W32)/.. submodule update --init --recursive third_party/dxbc-spirv
-	@test -d $(SM3_DXBC_OUT) || meson setup $(SM3_DXBC_OUT) $(SM3_DXBC_SRC) --buildtype=release
+	@test -d $(SM3_DXBC_OUT) || meson setup $(SM3_DXBC_OUT) $(SM3_DXBC_SRC) --buildtype=release $(SM3_MESON_CROSS)
 	ninja -C $(SM3_DXBC_OUT) libdxbc_spv.a
 # one stamp for the three libraries: macOS's make (3.81) has no grouped targets, and in a parallel build each library
 # would otherwise run its own cmake into the same folder
 $(SM3_SPVC_LIBS): $(SM3_SPVC_OUT)/.built
 $(SM3_SPVC_OUT)/.built:
 	@test -f $(SM3_SPVC_SRC)/CMakeLists.txt || git -C $(W32)/.. submodule update --init third_party/spirv-cross
-	cmake -S $(SM3_SPVC_SRC) -B $(SM3_SPVC_OUT) -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF >/dev/null
+	cmake -S $(SM3_SPVC_SRC) -B $(SM3_SPVC_OUT) -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_CLI=OFF $(SM3_CMAKE_PLAT) >/dev/null
 	ninja -C $(SM3_SPVC_OUT) spirv-cross-msl spirv-cross-glsl spirv-cross-core
 	@touch $@
 $(SM3MSL): $(W32)/tools/sm3msl/sm3msl.cpp $(W32)/runtime/sm3msl.h $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
@@ -33,7 +46,7 @@ sm3msl: $(SM3MSL)
 # the converter as a library for the runtime (shaders first seen while the game runs are converted then, and cached)
 SM3MSL_RT = $(BUILD)/sm3msl_lib.o $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
 $(BUILD)/sm3msl_lib.o: $(W32)/tools/sm3msl/sm3msl.cpp $(W32)/runtime/sm3msl.h $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
-	clang++ -std=c++17 -O2 -DSM3MSL_LIB -I$(SM3_DXBC_SRC) -I$(SM3_DXBC_SRC)/submodules/spirv_headers/include -I$(SM3_SPVC_SRC) \
+	$(PLAT_CXX) -std=c++17 -O2 $(ARCH) $(MINFLAG) -DSM3MSL_LIB -I$(SM3_DXBC_SRC) -I$(SM3_DXBC_SRC)/submodules/spirv_headers/include -I$(SM3_SPVC_SRC) \
 	    -I$(W32)/runtime -c $< -o $@
 
 # shaders-src: convert only (.metal per shader + sm3_shaders.inc); shaders: and compile them into shaders.metallib

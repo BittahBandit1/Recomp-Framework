@@ -12,6 +12,8 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <unordered_map>
+#include <unistd.h>
 extern "C" {
 #include "rt32.h"
 #include "mtl_render.h"
@@ -19,6 +21,7 @@ extern "C" {
 #include "d3d9_mtl_stubs.h"
 
 extern "C" void rt_window_size(uint32_t hwnd, int *w, int *h);
+extern "C" float rt_render_scale(void);   // display.cfg / RT_RENDER_SCALE
 extern "C" void rt_cocoa_screen_size(int *w, int *h);
 
 void d3d9mtl_unimplemented(const char *iface, const char *method) {
@@ -31,6 +34,27 @@ void d3d9mtl_unimplemented(const char *iface, const char *method) {
 }
 
 namespace {
+static int trace_frame;      // frame-structure trace armed (see trace_draw)
+static int trace_stage;
+static void trace_flush();
+static void mfx_end_frame();
+struct MfxFrame {
+    uint32_t frame = 0;
+    float jx = 0, jy = 0;                  // this frame's jitter, Metal pixels (y down)
+    MtlTex depth = 0;                       // the scene's depth (Metal texture)
+    float vp[4][16]; int vpn[4] = {}; int nvp = 0;   // distinct view-projections of the scene draws, with counts
+    float prev[16]; bool have_prev = false, reset = true, done = false;
+    MtlTex sub_in = 0, sub_out = 0;         // sampled-texture substitution after the upscale
+    MtlTex final_tex = 0;                   // the game's final image (copied to the backbuffer by StretchRect)
+    bool ran = true;                        // the last upscale ran (else no jitter: it would only shimmer)
+    bool scene_draw = false;                // the draw being prepared is a scene draw (mfx_object)
+    // object motion: per draw (keyed by its mesh and its order), the vertex constants that place it -- the bone
+    // palette c28..c102, the camera c224..c231 and the world matrix c232..c235 -- this frame and last
+    struct Snap { float c[87][4]; };
+    std::unordered_map<uint64_t, Snap> snaps[2]; int cur = 0;
+    std::unordered_map<uint64_t, int> seen;
+};
+static MfxFrame mfx;
 
 // ---------------- formats ----------------
 struct Fmt { D3DFORMAT d3d; uint32_t mtl; uint8_t swizzle, bytes, block, depth, rt; };   // bytes per texel / block
@@ -104,11 +128,13 @@ struct Ring {
 struct MSurface : Unk<Stub_IDirect3DSurface9> {
     MDevice *dev; IUnknown *container = nullptr;   // a texture (not referenced: it owns us) or nullptr
     MtlTex tex = 0; bool owns = false; int face = 0, level = 0;
-    D3DSURFACE_DESC desc = {};
+    D3DSURFACE_DESC desc = {};     // the size the game sees (render scale: the Metal texture may be smaller)
+    float sx = 1, sy = 1;          // Metal texture size / desc size (render scale)
+    MtlTex alt = 0; bool on_alt = false;   // depth: a render-scaled twin, used while bound with a scaled color target
     std::vector<uint8_t> sys;      // D3DPOOL_SYSTEMMEM surfaces (GetRenderTargetData targets) and lock staging
     void *readback = nullptr;      // GetRenderTargetData copy still in flight: collected at the next lock
     RECT lock_rect = {}; bool locked = false, lock_ro = false, lock_rect_set = false;
-    ~MSurface() { if (readback) mtlr_tex_readback_free(readback); if (owns && tex) mtlr_tex_destroy(tex); }
+    ~MSurface() { if (readback) mtlr_tex_readback_free(readback); if (owns && tex) mtlr_tex_destroy(tex); if (alt) mtlr_tex_destroy(alt); }
     HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **d) override;
     HRESULT STDMETHODCALLTYPE GetDesc(D3DSURFACE_DESC *d) override { if (!d) return D3DERR_INVALIDCALL; *d = desc; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetContainer(REFIID, void **out) override {
@@ -178,13 +204,14 @@ UINT level_count(UINT w, UINT h, UINT levels) { if (levels) return levels; UINT 
 // ---------------- textures ----------------
 template <class Iface> struct MTexBase : Unk<Iface> {
     MDevice *dev; MtlTex tex = 0; D3DFORMAT format; DWORD usage; D3DPOOL pool; UINT width, height, levels;
+    float sx = 1, sy = 1;            // render scale: Metal texture size / width, height (the size the game sees)
     std::vector<MSurface *> surfs;   // per face * levels + level
     ~MTexBase() { for (auto *s : surfs) if (s) { s->tex = 0; s->container = nullptr; s->Release(); } if (tex) mtlr_tex_destroy(tex); }
     MSurface *surf(int face, UINT level) {
         size_t i = (size_t)face * levels + level;
         if (i >= surfs.size()) return nullptr;
         if (!surfs[i]) {
-            MSurface *s = new MSurface(); s->dev = dev; s->container = this; s->tex = tex; s->face = face; s->level = (int)level;
+            MSurface *s = new MSurface(); s->dev = dev; s->container = this; s->tex = tex; s->face = face; s->level = (int)level; s->sx = sx; s->sy = sy;
             D3DSURFACE_DESC &d = s->desc; d.Format = format; d.Type = D3DRTYPE_SURFACE; d.Usage = usage; d.Pool = pool;
             d.MultiSampleType = D3DMULTISAMPLE_NONE; d.Width = width >> level ? width >> level : 1; d.Height = height >> level ? height >> level : 1;
             surfs[i] = s;
@@ -226,7 +253,11 @@ struct MCube : MTexBase<Stub_IDirect3DCubeTexture9> {
 MtlTex tex_of(IDirect3DBaseTexture9 *t, D3DFORMAT *fmt = nullptr) {
     if (!t) return 0;
     D3DRESOURCETYPE ty = t->GetType();
-    if (ty == D3DRTYPE_TEXTURE) { auto *x = static_cast<MTexture *>(static_cast<IDirect3DTexture9 *>(t)); if (fmt) *fmt = x->format; return x->tex; }
+    if (ty == D3DRTYPE_TEXTURE) {
+        auto *x = static_cast<MTexture *>(static_cast<IDirect3DTexture9 *>(t)); if (fmt) *fmt = x->format;
+        if (!x->surfs.empty() && x->surfs[0] && x->surfs[0]->on_alt) return x->surfs[0]->alt;   // render-scaled depth twin
+        return x->tex;
+    }
     if (ty == D3DRTYPE_CUBETEXTURE) { auto *x = static_cast<MCube *>(static_cast<IDirect3DCubeTexture9 *>(t)); if (fmt) *fmt = x->format; return x->tex; }
     return 0;
 }
@@ -234,6 +265,7 @@ MtlTex tex_of(IDirect3DBaseTexture9 *t, D3DFORMAT *fmt = nullptr) {
 extern "C" int rt_game_apply_resolution(void) __attribute__((weak));
 extern "C" int rt_d3d9_reset_wanted(void); extern "C" void rt_d3d9_reset_done(void);
 extern "C" int rt_game_draw_up(uint32_t vs, uint32_t ps, void *verts, unsigned n, unsigned stride) __attribute__((weak));
+extern "C" { void *rt_draw_tex0; unsigned rt_draw_tex0_w, rt_draw_tex0_h; const float *rt_draw_vconst; int rt_draw_vp[4]; }   // texture 0 of the draw rt_game_draw_up sees
 // ---------------- vertex / index buffers ----------------
 template <class Iface, class Desc> struct MBuffer : Unk<Iface> {
     MDevice *dev; uint32_t addr = 0, size = 0; Desc desc = {}; uint64_t last_use = 0;
@@ -300,8 +332,34 @@ struct MDecl : Unk<Stub_IDirect3DVertexDeclaration9> {
         layout = mtlr_vertex_layout(e, n);
     }
 };
+// the float constant registers a shader declares in its constant table (CTAB comment block), bit per register
+static void ctab_fregs(const uint32_t *t, uint32_t n, uint64_t out[4]) {
+    for (uint32_t i = 1; i < n; ) {
+        uint32_t op = t[i] & 0xFFFF;
+        if (op == 0xFFFF) break;
+        if (op == 0xFFFE) {
+            uint32_t len = t[i] >> 16;
+            if (len >= 8 && t[i + 1] == 0x42415443u) {   // 'CTAB'
+                const uint8_t *b = (const uint8_t *)&t[i + 2]; uint32_t bytes = (len - 1) * 4;
+                uint32_t nconst = *(const uint32_t *)(b + 12), info = *(const uint32_t *)(b + 16);
+                for (uint32_t k = 0; k < nconst && info + 20 * (k + 1) <= bytes; k++) {
+                    const uint8_t *c = b + info + 20 * k;
+                    uint16_t set = *(const uint16_t *)(c + 4), idx = *(const uint16_t *)(c + 6), cnt = *(const uint16_t *)(c + 8);
+                    if (set != 2) continue;   // D3DXRS_FLOAT4
+                    for (uint32_t r = idx; r < (uint32_t)idx + cnt && r < 256; r++) out[r >> 6] |= 1ull << (r & 63);
+                }
+            }
+            i += 1 + len; continue;
+        }
+        i += 1 + ((t[i] >> 24) & 0xF);
+    }
+}
 template <class Iface> struct MShader : Unk<Iface> {
     MDevice *dev; std::vector<uint32_t> tokens; uint32_t hash = 0;
+    uint64_t fregs[4] = {};   // float constant registers the shader declares (its CTAB), bit per register
+    struct Def { uint32_t reg; float v[4]; };
+    std::vector<Def> defs;    // its own float constants (def): D3D9 shows them to the shader in place of the API's,
+                              // relative addressing included (c[a0.x + n] into a def'd table)
     HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **d) override { if (!d) return D3DERR_INVALIDCALL; *d = dev_iface(dev); (*d)->AddRef(); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *n) override {
         if (!n) return D3DERR_INVALIDCALL;
@@ -371,6 +429,7 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     D3DVIEWPORT9 vp = {}; RECT scissor = {};
     BOOL bconst[2][16] = {}; int iconst[2][16][4] = {};
     float vconst[256][4] = {};
+    float pconst[224][4] = {};   // pixel float constants (the frame trace reads them)
     uint32_t ffp_vs = 0, ffp_ps = 0, ffp_layout = 0;
     int prepare(int prim_d3d, bool *ffp);
     void ffp_end();
@@ -405,7 +464,16 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     HRESULT STDMETHODCALLTYPE GetSwapChain(UINT i, IDirect3DSwapChain9 **out) override;
     UINT STDMETHODCALLTYPE GetNumberOfSwapChains() override { return 1; }
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS *p) override { return ResetEx(p, nullptr); }
-    HRESULT STDMETHODCALLTYPE Present(const RECT *, const RECT *, HWND, const RGNDATA *) override { if (rt_d3d9_reset_wanted() && rt_game_apply_resolution && !in_apply) { in_apply = true; rt_game_apply_resolution(); in_apply = false; rt_d3d9_reset_done(); } reap_frees(); mtlr_present(pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? 0 : 1); return S_OK; }
+    HRESULT STDMETHODCALLTYPE Present(const RECT *, const RECT *, HWND, const RGNDATA *) override { if (rt_d3d9_reset_wanted() && rt_game_apply_resolution && !in_apply) { in_apply = true; rt_game_apply_resolution(); in_apply = false; rt_d3d9_reset_done(); } reap_frees();
+        if (trace_frame) { trace_flush(); rt_log("[frame] ---- end"); trace_frame = 0; }
+        mfx_end_frame();
+        { static const char *cd = getenv("RT_CAPTURE_DIR"); char f[1100], f2[1110];   // testing: "<mfx 0|1> <jitter sign>"
+          if (cd) { snprintf(f, sizeof f, "%s/mfxctl", cd); FILE *c = fopen(f, "r");
+            if (c) { int on = 1, dbg = 0, fx = -1, ms = -1; float js = 1, mv = 1; if (fscanf(c, "%d %f %f %d %d %d", &on, &js, &mv, &dbg, &fx, &ms) >= 1) { mtlr_set_mfx(on); mtlr_mfx_jsign(js); mtlr_mfx_mvsign(mv); mtlr_mfx_debug(dbg); if (fx >= 0) mtlr_set_fxaa(fx); if (ms >= 0) mtlr_set_msaa(ms); rt_log("[mfx] ctl: on %d jitter sign %g mv sign %g debug %d fxaa %d msaa %d", on, js, mv, dbg, fx, ms); }
+                     fclose(c); snprintf(f2, sizeof f2, "%s.done", f); rename(f, f2); } } }
+        { static const char *cd = getenv("RT_CAPTURE_DIR"); char f[1100], f2[1110];
+          if (cd) { snprintf(f, sizeof f, "%s/trace", cd); if (access(f, F_OK) == 0) { snprintf(f2, sizeof f2, "%s.done", f); rename(f, f2); trace_frame = 1; trace_stage = 0; rt_log("[frame] ---- begin (backbuffer %u, mfx %d)", backbuf ? backbuf->tex : 0, mtlr_mfx_on()); } } }
+        mtlr_present(pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? 0 : 1); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **out) override {
         if (!out || !backbuf) return D3DERR_INVALIDCALL; backbuf->AddRef(); *out = backbuf; return S_OK;
     }
@@ -416,9 +484,16 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
 
     HRESULT STDMETHODCALLTYPE CreateTexture(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *) override {
         if (!out || !w || !h) return D3DERR_INVALIDCALL;
-        MtlTex t = make_tex(MTLR_TEX_2D, w, h, levels, usage, fmt);
+        // 3D render scale (see scaled_size): the Metal texture is smaller, the game still sees the full size
+        UINT rw = w, rh = h; scaled_size(fmt, usage, &rw, &rh, true);
+        MtlTex t = make_tex(MTLR_TEX_2D, rw, rh, rw != w || rh != h ? 1 : levels, usage, fmt);
         if (!t) return D3DERR_INVALIDCALL;
         MTexture *x = new MTexture(); x->dev = this; x->tex = t; x->format = fmt; x->usage = usage; x->pool = pool; x->width = w; x->height = h;
+        x->sx = (float)rw / (float)w; x->sy = (float)rh / (float)h;
+        // MSAA (mtlr_set_msaa) may draw the 3D scene's targets multisampled: its HDR color targets and the
+        // window-size depth textures that go with them (not the 8-bit or UI targets)
+        if (((usage & D3DUSAGE_RENDERTARGET) && fmt == D3DFMT_A16B16G16R16F && w > 640 && h > 360) ||
+            ((usage & D3DUSAGE_DEPTHSTENCIL) && w == pp.BackBufferWidth && h == pp.BackBufferHeight)) mtlr_tex_msaa_ok(t);
         x->levels = level_count(w, h, levels); x->surfs.resize(x->levels);
         *out = x; return S_OK;
     }
@@ -445,10 +520,33 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
         b->desc.Format = fmt; b->desc.Type = D3DRTYPE_INDEXBUFFER; b->desc.Usage = usage; b->desc.Pool = pool; b->desc.Size = n;
         *out = b; return S_OK;
     }
+    // 3D render scale (display.cfg render_scale / RT_RENDER_SCALE): the 3D scene's targets get smaller Metal textures
+    // while the game keeps seeing (and setting viewports for) the full size; draws into them get their viewport and
+    // scissor scaled (prepare), copies their rects (StretchRect). Scaled: the big HDR targets (the scene and its
+    // post chain; the small HDR ones are bloom/luminance and keep their sizes). Depth buffers keep their size and get
+    // a scaled twin while bound with a scaled color target (apply_targets): the same depth texture serves the scene
+    // and, full size, the HUD. Not the backbuffer or LDR targets
+    // (the UI/HUD, drawn straight to the backbuffer, stays sharp).
+    void scaled_size(D3DFORMAT fmt, DWORD usage, UINT *w, UINT *h, bool texture) {
+        float sc = rt_render_scale();
+        if (!(sc > 0.0f && sc != 1.0f)) return;
+        bool hdr = (usage & D3DUSAGE_RENDERTARGET) && fmt == D3DFMT_A16B16G16R16F && *w > 640 && *h > 360;
+        // window-size 8-bit render target textures: the scene's depth-of-field copy (drawn from the HDR scene, read
+        // back by the composite: left full size it upsamples and then downsamples the scene). Not render target
+        // surfaces: the game's final image (UI drawn into it) is one, copied to the backbuffer by StretchRect.
+        bool ldr = texture && (usage & D3DUSAGE_RENDERTARGET) && (fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8) &&
+                   *w == pp.BackBufferWidth && *h == pp.BackBufferHeight && !getenv("RT_RS_NO_LDR");
+        if (!hdr && !ldr) return;
+        if (ldr) rt_log("[d3d9-mtl] render scale: window-size 8-bit texture target scaled");
+        UINT nw = (UINT)((float)*w * sc + 0.5f), nh = (UINT)((float)*h * sc + 0.5f);
+        if (nw >= 1 && nh >= 1) { *w = nw; *h = nh; }
+    }
     MSurface *new_surface(UINT w, UINT h, D3DFORMAT fmt, DWORD usage, D3DPOOL pool) {
         MSurface *s = new MSurface(); s->dev = this;
         s->desc.Format = fmt; s->desc.Type = D3DRTYPE_SURFACE; s->desc.Usage = usage; s->desc.Pool = pool; s->desc.Width = w; s->desc.Height = h;
-        if (pool != D3DPOOL_SYSTEMMEM) { s->tex = make_tex(MTLR_TEX_2D, w, h, 1, usage, fmt); s->owns = true; if (!s->tex) { s->Release(); return nullptr; } }
+        UINT rw = w, rh = h; if (pool != D3DPOOL_SYSTEMMEM && !(usage & D3DUSAGE_DEPTHSTENCIL)) scaled_size(fmt, usage, &rw, &rh, false);
+        s->sx = (float)rw / (float)w; s->sy = (float)rh / (float)h;
+        if (pool != D3DPOOL_SYSTEMMEM) { s->tex = make_tex(MTLR_TEX_2D, rw, rh, 1, usage, fmt); s->owns = true; if (!s->tex) { s->Release(); return nullptr; } }
         return s;
     }
     HRESULT STDMETHODCALLTYPE CreateRenderTarget(UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **out, HANDLE *) override {
@@ -481,16 +579,18 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     HRESULT STDMETHODCALLTYPE StretchRect(IDirect3DSurface9 *src, const RECT *sr, IDirect3DSurface9 *dst, const RECT *dr, D3DTEXTUREFILTERTYPE f) override {
         auto *s = static_cast<MSurface *>(src), *d = static_cast<MSurface *>(dst);
         if (!s || !d || !s->tex || !d->tex) return D3DERR_INVALIDCALL;
+        if (d == backbuf) mfx.final_tex = s->tex;   // the game draws its frame elsewhere and copies it over
         int a[4] = {0, 0, (int)s->desc.Width, (int)s->desc.Height}, b[4] = {0, 0, (int)d->desc.Width, (int)d->desc.Height};
         if (sr) { a[0] = sr->left; a[1] = sr->top; a[2] = sr->right; a[3] = sr->bottom; }
         if (dr) { b[0] = dr->left; b[1] = dr->top; b[2] = dr->right; b[3] = dr->bottom; }
+        for (int k = 0; k < 4; k++) { a[k] = (int)lroundf(a[k] * (k & 1 ? s->sy : s->sx)); b[k] = (int)lroundf(b[k] * (k & 1 ? d->sy : d->sx)); }
         mtlr_copy(s->tex, a, d->tex, b, f == D3DTEXF_LINEAR);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ColorFill(IDirect3DSurface9 *surf, const RECT *, D3DCOLOR c) override {
         auto *s = static_cast<MSurface *>(surf); if (!s || !s->tex) return D3DERR_INVALIDCALL;
         MtlTarget col[4] = {s->target(false)}; MtlTarget none = {};
-        mtlr_set_targets(col, none); mtlr_set_viewport(0, 0, (float)s->desc.Width, (float)s->desc.Height, 0, 1);
+        mtlr_set_targets(col, none); mtlr_set_viewport(0, 0, (float)s->desc.Width * s->sx, (float)s->desc.Height * s->sy, 0, 1);
         float rgba[4] = {((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, (c >> 24) / 255.f};
         mtlr_clear(MTLR_CLEAR_COLOR, rgba, 1, 0);
         apply_targets_dirty = true; return S_OK;
@@ -517,7 +617,7 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     HRESULT STDMETHODCALLTYPE EndScene() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Clear(DWORD, const D3DRECT *, DWORD flags, D3DCOLOR c, float z, DWORD st) override {
         apply_targets();
-        mtlr_set_viewport((float)vp.X, (float)vp.Y, (float)vp.Width, (float)vp.Height, vp.MinZ, vp.MaxZ);
+        set_viewport_scaled(0, 0);
         int f = 0;
         if (flags & D3DCLEAR_TARGET) f |= MTLR_CLEAR_COLOR;
         if ((flags & D3DCLEAR_ZBUFFER) && ds) f |= MTLR_CLEAR_DEPTH;
@@ -541,6 +641,13 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     HRESULT STDMETHODCALLTYPE SetClipStatus(const D3DCLIPSTATUS9 *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE GetTexture(DWORD st, IDirect3DBaseTexture9 **out) override {
         int i = stage_index(st); if (i < 0 || !out) return D3DERR_INVALIDCALL; *out = tex[i]; if (tex[i]) tex[i]->AddRef(); return S_OK;
+    }
+    void note_tex0() {
+        rt_draw_vconst = vconst[0]; rt_draw_vp[0] = (int)vp.X; rt_draw_vp[1] = (int)vp.Y; rt_draw_vp[2] = (int)vp.Width; rt_draw_vp[3] = (int)vp.Height;
+        rt_draw_tex0 = tex[0]; rt_draw_tex0_w = rt_draw_tex0_h = 0;
+        if (tex[0] && tex[0]->GetType() == D3DRTYPE_TEXTURE) {
+            D3DSURFACE_DESC d; if (((IDirect3DTexture9 *)tex[0])->GetLevelDesc(0, &d) == S_OK) { rt_draw_tex0_w = d.Width; rt_draw_tex0_h = d.Height; }
+        }
     }
     HRESULT STDMETHODCALLTYPE SetTexture(DWORD st, IDirect3DBaseTexture9 *t) override { int i = stage_index(st); if (i < 0) return D3DERR_INVALIDCALL; set_ref(tex[i], t); return S_OK; }
     static int stage_index(DWORD st) { return st < 16 ? (int)st : st >= D3DVERTEXTEXTURESAMPLER0 && st <= D3DVERTEXTEXTURESAMPLER3 ? (int)(16 + st - D3DVERTEXTEXTURESAMPLER0) : -1; }
@@ -576,6 +683,19 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
         uint32_t n = sm3_length((const uint32_t *)fn);
         s->tokens.assign((const uint32_t *)fn, (const uint32_t *)fn + n);
         s->hash = mtlr_shader_add(s->tokens.data(), n);
+        ctab_fregs(s->tokens.data(), n, s->fregs);
+        for (uint32_t i = 1; i < n; ) {   // def c#, x, y, z, w
+            uint32_t op = s->tokens[i] & 0xFFFF;
+            if (op == 0xFFFF) break;
+            if (op == 0xFFFE) { i += 1 + (s->tokens[i] >> 16); continue; }
+            uint32_t len = (s->tokens[i] >> 24) & 0xF;
+            if (op == 0x51 && len >= 5 && i + 5 < n) {
+                uint32_t d = s->tokens[i + 1];
+                uint32_t type = ((d >> 28) & 7) | ((d >> 8) & 0x18);
+                if (type == 2) { typename S::Def df; df.reg = d & 0x7FF; memcpy(df.v, &s->tokens[i + 2], 16); if (df.reg < 256) s->defs.push_back(df); }   // D3DSPR_CONST
+            }
+            i += 1 + len;
+        }
         if (!mtlr_shader_info(s->hash)) rt_log("[d3d9-mtl] shader %08x did not convert", s->hash);
         return s;
     }
@@ -588,7 +708,7 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     HRESULT STDMETHODCALLTYPE CreatePixelShader(const DWORD *fn, IDirect3DPixelShader9 **out) override { if (!fn || !out) return D3DERR_INVALIDCALL; *out = make_shader<MPS>(fn); return S_OK; }
     HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9 *s) override { set_ref(ps, static_cast<MPS *>(s)); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9 **out) override { if (!out) return D3DERR_INVALIDCALL; *out = ps; if (ps) ps->AddRef(); return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT r, const float *v, UINT n) override { if (!v || r + n > 224) return D3DERR_INVALIDCALL; mtlr_set_consts(SM3_STAGE_PIXEL, (int)r, v, (int)n); return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT r, const float *v, UINT n) override { if (!v || r + n > 224) return D3DERR_INVALIDCALL; memcpy(pconst[r], v, n * 16); mtlr_set_consts(SM3_STAGE_PIXEL, (int)r, v, (int)n); return S_OK; }
     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantI(UINT r, const int *v, UINT n) override { if (!v || r + n > 16) return D3DERR_INVALIDCALL; memcpy(iconst[1][r], v, n * 16); mtlr_set_consts_i(SM3_STAGE_PIXEL, (int)r, v, (int)n); return S_OK; }
     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantB(UINT r, const BOOL *v, UINT n) override { if (!v || r + n > 16) return D3DERR_INVALIDCALL; for (UINT i = 0; i < n; i++) bconst[1][r + i] = v[i]; push_bools(1); return S_OK; }
     void push_bools(int stage) { uint32_t bits = 0; for (int i = 0; i < 16; i++) if (bconst[stage][i]) bits |= 1u << i; mtlr_set_consts_b(stage, bits); }
@@ -628,6 +748,24 @@ struct MDevice : Unk<Stub_IDirect3DDevice9Ex> {
     }
 
     void apply_targets();
+    void trace_draw();
+    void mfx_draw();
+    void apply_defs();
+    std::vector<std::pair<int, int>> def_overlay;   // (stage, register) holding a shader def over the API's value
+    void mfx_object(UINT a, UINT b, INT c);
+    // render scale of the bound targets (color 0, else depth): Metal size / the size the game sees
+    void target_scale(float *x, float *y) {
+        MSurface *t = rt[0] ? rt[0] : ds; *x = t ? t->sx : 1; *y = t ? t->sy : 1;
+    }
+    // the game's viewport, scaled to the bound targets' Metal size, moved by (jx, jy) Metal pixels. The renderer
+    // moves every viewport by half a pixel (D3D9 pixel centers); games cancel that with a half-pixel shift of their
+    // own, which for a scaled target is half a *game* pixel: move by that much instead, or every full-screen copy
+    // into a scaled target lands between texels and blurs.
+    void set_viewport_scaled(float jx, float jy) {
+        float x, y; target_scale(&x, &y);
+        jx += 0.5f * x - 0.5f; jy += 0.5f * y - 0.5f;
+        mtlr_set_viewport((float)vp.X * x + jx, (float)vp.Y * y + jy, (float)vp.Width * x, (float)vp.Height * y, vp.MinZ, vp.MaxZ);
+    }
     MtlTarget cur_color[4] = {}; MtlTarget cur_depth = {};
 };
 IDirect3DDevice9 *dev_iface(MDevice *d) { return d; }
@@ -699,21 +837,210 @@ void MDevice::apply_targets() {
     MtlTarget col[4] = {}; MtlTarget dep = {};
     bool srgb = rs[D3DRS_SRGBWRITEENABLE] != 0;
     for (int i = 0; i < 4; i++) if (rt[i] && rt[i]->tex) col[i] = rt[i]->target(srgb && i == 0);
-    if (ds && ds->tex) dep = ds->target(false);
+    if (ds && ds->tex) {
+        dep = ds->target(false);
+        MSurface *c = rt[0];
+        bool alt = c && c->tex && (c->sx != 1 || c->sy != 1) && ds->sx == 1 && ds->desc.Width == c->desc.Width && ds->desc.Height == c->desc.Height;
+        if (alt && !ds->alt) {
+            const MtlTexDesc *cd = mtlr_tex_desc(c->tex);
+            if (cd) ds->alt = make_tex(MTLR_TEX_2D, cd->width >> c->level, cd->height >> c->level, 1, ds->desc.Usage | D3DUSAGE_DEPTHSTENCIL, ds->desc.Format);
+            if (ds->alt && ds->container) mtlr_tex_msaa_ok(ds->alt);   // the scene depth's twin, as the depth itself
+        }
+        ds->on_alt = alt && ds->alt;
+        if (ds->on_alt) { dep.tex = ds->alt; dep.level = 0; }
+    }
     mtlr_set_targets(col, dep);
+}
+
+// ---- MetalFX temporal AA / upscaling (mtlr_mfx_*) ----
+// The scene's draws (into a window-size HDR target, with depth, by a camera vertex shader: one declaring the
+// projection register c224) are jittered by a sub-pixel viewport offset; the camera matrices of those draws (the
+// view-projection used by most of them) and their depth are kept. At the first draw into the backbuffer that samples
+// a window-size HDR target (the tone-mapping pass), that target goes through the MetalFX temporal scaler (with motion
+// vectors from depth and this and the last frame's view-projection) and the draw, and the rest of the frame, sample
+// the full-size result instead.
+static float halton(int i, int b) { float f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
+static bool inv4(const float *m, float *out) {   // column-major 4x4 inverse
+    double inv[16], a[16]; for (int i = 0; i < 16; i++) a[i] = m[i];
+    inv[0] = a[5]*a[10]*a[15]-a[5]*a[11]*a[14]-a[9]*a[6]*a[15]+a[9]*a[7]*a[14]+a[13]*a[6]*a[11]-a[13]*a[7]*a[10];
+    inv[4] = -a[4]*a[10]*a[15]+a[4]*a[11]*a[14]+a[8]*a[6]*a[15]-a[8]*a[7]*a[14]-a[12]*a[6]*a[11]+a[12]*a[7]*a[10];
+    inv[8] = a[4]*a[9]*a[15]-a[4]*a[11]*a[13]-a[8]*a[5]*a[15]+a[8]*a[7]*a[13]+a[12]*a[5]*a[11]-a[12]*a[7]*a[9];
+    inv[12] = -a[4]*a[9]*a[14]+a[4]*a[10]*a[13]+a[8]*a[5]*a[14]-a[8]*a[6]*a[13]-a[12]*a[5]*a[10]+a[12]*a[6]*a[9];
+    inv[1] = -a[1]*a[10]*a[15]+a[1]*a[11]*a[14]+a[9]*a[2]*a[15]-a[9]*a[3]*a[14]-a[13]*a[2]*a[11]+a[13]*a[3]*a[10];
+    inv[5] = a[0]*a[10]*a[15]-a[0]*a[11]*a[14]-a[8]*a[2]*a[15]+a[8]*a[3]*a[14]+a[12]*a[2]*a[11]-a[12]*a[3]*a[10];
+    inv[9] = -a[0]*a[9]*a[15]+a[0]*a[11]*a[13]+a[8]*a[1]*a[15]-a[8]*a[3]*a[13]-a[12]*a[1]*a[11]+a[12]*a[3]*a[9];
+    inv[13] = a[0]*a[9]*a[14]-a[0]*a[10]*a[13]-a[8]*a[1]*a[14]+a[8]*a[2]*a[13]+a[12]*a[1]*a[10]-a[12]*a[2]*a[9];
+    inv[2] = a[1]*a[6]*a[15]-a[1]*a[7]*a[14]-a[5]*a[2]*a[15]+a[5]*a[3]*a[14]+a[13]*a[2]*a[7]-a[13]*a[3]*a[6];
+    inv[6] = -a[0]*a[6]*a[15]+a[0]*a[7]*a[14]+a[4]*a[2]*a[15]-a[4]*a[3]*a[14]-a[12]*a[2]*a[7]+a[12]*a[3]*a[6];
+    inv[10] = a[0]*a[5]*a[15]-a[0]*a[7]*a[13]-a[4]*a[1]*a[15]+a[4]*a[3]*a[13]+a[12]*a[1]*a[7]-a[12]*a[3]*a[5];
+    inv[14] = -a[0]*a[5]*a[14]+a[0]*a[6]*a[13]+a[4]*a[1]*a[14]-a[4]*a[2]*a[13]-a[12]*a[1]*a[6]+a[12]*a[2]*a[5];
+    inv[3] = -a[1]*a[6]*a[11]+a[1]*a[7]*a[10]+a[5]*a[2]*a[11]-a[5]*a[3]*a[10]-a[9]*a[2]*a[7]+a[9]*a[3]*a[6];
+    inv[7] = a[0]*a[6]*a[11]-a[0]*a[7]*a[10]-a[4]*a[2]*a[11]+a[4]*a[3]*a[10]+a[8]*a[2]*a[7]-a[8]*a[3]*a[6];
+    inv[11] = -a[0]*a[5]*a[11]+a[0]*a[7]*a[9]+a[4]*a[1]*a[11]-a[4]*a[3]*a[9]-a[8]*a[1]*a[7]+a[8]*a[3]*a[5];
+    inv[15] = a[0]*a[5]*a[10]-a[0]*a[6]*a[9]-a[4]*a[1]*a[10]+a[4]*a[2]*a[9]+a[8]*a[1]*a[6]-a[8]*a[2]*a[5];
+    double det = a[0]*inv[0]+a[1]*inv[4]+a[2]*inv[8]+a[3]*inv[12];
+    if (fabs(det) < 1e-30) return false;
+    for (int i = 0; i < 16; i++) out[i] = (float)(inv[i] / det);
+    return true;
+}
+static void mfx_end_frame() {
+    if (mfx.done) {
+        int best = 0; for (int i = 1; i < mfx.nvp; i++) if (mfx.vpn[i] > mfx.vpn[best]) best = i;
+        memcpy(mfx.prev, mfx.vp[best], 64); mfx.have_prev = true; mfx.reset = false;
+        mfx.ran = mfx.sub_out != 0;
+    } else mfx.reset = true;   // no scene this frame (menus, loading): start over next time
+    mfx.nvp = 0; mfx.depth = 0; mfx.done = false; mfx.sub_in = mfx.sub_out = 0;
+    mfx.cur ^= 1; mfx.snaps[mfx.cur].clear(); mfx.seen.clear();
+    mtlr_mv_reset();
+    mfx.frame++;
+    int i = (int)(mfx.frame % 32) + 1;
+    mfx.jx = mfx.ran ? halton(i, 2) - 0.5f : 0; mfx.jy = mfx.ran ? halton(i, 3) - 0.5f : 0;
+}
+
+// RT_CAPTURE_DIR/trace (a file): log the next frame's structure, one line per run of draws into the same targets:
+// color and depth targets, draws, draws with a camera vertex shader (declares the camera projection register),
+// and which render-target textures those draws sample
+struct TraceSeg { MtlTex c = 0, d = 0; int draws = 0, cam = 0; std::vector<MtlTex> sampled; uint32_t ps = 0; char px[200] = ""; };
+static TraceSeg trace_seg;
+// trace frames also write each window-size color target as it was left (RT_CAPTURE_DIR/stage_NN_*.raw: width,
+// height, MTLPixelFormat, pitch, then the rows), to see what each pass does to the image
+static void trace_dump(MtlTex t, const char *tag) {
+    const MtlTexDesc *d = t ? mtlr_tex_desc(t) : nullptr; static const char *cd = getenv("RT_CAPTURE_DIR");
+    if (!d || !cd || d->width < 256 || (d->format != 115 && d->format != 80 && d->format != 30)) return;
+    uint32_t bpp = d->format == 115 ? 8 : d->format == 30 ? 2 : 4, pitch = d->width * bpp;
+    std::vector<uint8_t> px((size_t)pitch * d->height);
+    mtlr_tex_download(t, 0, 0, px.data(), pitch);
+    char f[1200]; snprintf(f, sizeof f, "%s/stage_%02d_%s_t%u_%ux%u_pf%u.raw", cd, trace_stage++, tag, t, d->width, d->height, d->format);
+    if (FILE *o = fopen(f, "wb")) { uint32_t h[4] = {d->width, d->height, d->format, pitch}; fwrite(h, 4, 4, o); fwrite(px.data(), 1, px.size(), o); fclose(o); }
+}
+static void trace_flush() {
+    TraceSeg &g = trace_seg;
+    if (!g.draws) return;
+    { char tag[16]; snprintf(tag, sizeof tag, "ps%08x", g.ps); trace_dump(g.c, tag); }
+    const MtlTexDesc *cd = g.c ? mtlr_tex_desc(g.c) : nullptr, *dd = g.d ? mtlr_tex_desc(g.d) : nullptr;
+    char smp[256] = ""; int k = 0;
+    for (MtlTex t : g.sampled) { const MtlTexDesc *x = mtlr_tex_desc(t); k += snprintf(smp + k, sizeof smp - k, " %u(%ux%u)", t, x ? x->width : 0, x ? x->height : 0); if (k > 220) break; }
+    rt_log("[frame] C=%u %ux%u pf%u  D=%u %ux%u  draws %d cam %d  samples:%s  ps %08x%s", g.c, cd ? cd->width : 0, cd ? cd->height : 0, cd ? cd->format : 0,
+           g.d, dd ? dd->width : 0, dd ? dd->height : 0, g.draws, g.cam, smp, g.ps, g.px);
+    g = TraceSeg();
+}
+void MDevice::trace_draw() {
+    MtlTex c = rt[0] ? rt[0]->tex : 0, d = ds ? ds->tex : 0;
+    if (c != trace_seg.c || d != trace_seg.d) { trace_flush(); trace_seg.c = c; trace_seg.d = d; }
+    if (!trace_seg.draws && ps) {   // the first draw's pixel shader, and its constants that look like texel sizes
+        trace_seg.ps = ps->hash; int k = 0;
+        for (int r = 0; r < 224 && k < 180; r++) for (int j = 0; j < 4; j++) {
+            float v = pconst[r][j];
+            if (v > 0 && v < 0.01f) { float inv = 1.0f / v; if (fabsf(inv - roundf(inv)) < 0.02f && roundf(inv) >= 60) { k += snprintf(trace_seg.px + k, sizeof trace_seg.px - k, " c%d.%c=1/%d", r, "xyzw"[j], (int)roundf(inv)); } }
+        }
+    }
+    trace_seg.draws++;
+    if (vs && ((vs->fregs[224 >> 6] >> (224 & 63)) & 1)) trace_seg.cam++;
+    for (int i = 0; i < 16; i++) {
+        if (!tex[i] || tex[i]->GetType() != D3DRTYPE_TEXTURE) continue;
+        auto *x = static_cast<MTexture *>(static_cast<IDirect3DTexture9 *>(tex[i]));
+        if (x->format == D3DFMT_A8L8) {   // a glyph cache (dynamic A8L8): its contents, once per trace
+            static uint32_t dumped_frame; static MtlTex last;
+            if (last != x->tex || dumped_frame != (uint32_t)trace_stage) { last = x->tex; dumped_frame = (uint32_t)trace_stage; trace_dump(x->tex, "a8l8"); }
+        }
+        if (!(x->usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))) continue;
+        bool have = false; for (MtlTex t : trace_seg.sampled) if (t == x->tex) have = true;
+        if (!have) trace_seg.sampled.push_back(x->tex);
+    }
+}
+
+// a scene draw (mfx_draw) about to be issued: if it moved since last frame (its world matrix or bones changed), have
+// the renderer record it for the object motion pass, with last frame's placement
+void MDevice::mfx_object(UINT a, UINT b, INT c) {
+    if (!mfx.scene_draw) return;
+    mfx.scene_draw = false;
+    uint64_t k = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { k = (k ^ v) * 1099511628211ull; };
+    mix(vs->hash); mix(streams[0].vb ? streams[0].vb->addr : 0); mix(streams[0].off); mix(ib ? ib->addr : 0); mix(a); mix(b); mix((uint32_t)c);
+    k += (uint64_t)(mfx.seen[k]++) * 0x9E3779B97F4A7C15ull;   // the same mesh drawn again (another instance)
+    bool pal = (vs->fregs[0] >> 28) & 1;
+    MfxFrame::Snap &now = mfx.snaps[mfx.cur][k];
+    memcpy(now.c[0], vconst[28], 75 * 16); memcpy(now.c[75], vconst[224], 12 * 16);
+    auto it = mfx.snaps[mfx.cur ^ 1].find(k);
+    if (it == mfx.snaps[mfx.cur ^ 1].end()) return;   // new this frame: no motion known
+    const MfxFrame::Snap &was = it->second;
+    // moved: its world matrix (c232..235) or, when skinned, its bone palette (c28..102) changed by more than
+    // rounding. Most skinned scenery recomputes the same pose every frame with float noise (under 0.001 in
+    // TC3 for 85% of them); replaying those in the motion pass cost several ms a frame for no visible motion
+    auto differs = [](const float (*x)[4], const float (*y)[4], int n) {
+        for (int r = 0; r < n; r++) for (int j = 0; j < 4; j++) if (fabsf(x[r][j] - y[r][j]) > 1e-3f) return true;
+        return false;
+    };
+    bool moved = differs(&now.c[83], &was.c[83], 4) || (pal && differs(&now.c[0], &was.c[0], 75));
+    if (!moved) return;   // static: the camera's motion (from depth) is right
+    static float prev[256][4];
+    memcpy(prev, vconst, sizeof prev);
+    if (pal) memcpy(prev[28], was.c[0], 75 * 16);
+    memcpy(prev[224], was.c[75], 12 * 16);
+    for (auto &d : vs->defs) memcpy(prev[d.reg], d.v, 16);   // the shader's own constants, as in the draw
+    mtlr_mv_next(prev[0], vs->tokens.data(), (uint32_t)vs->tokens.size());
+}
+static bool big_hdr(const D3DSURFACE_DESC &d) { return d.Format == D3DFMT_A16B16G16R16F && d.Width > 640 && d.Height > 360; }
+void MDevice::mfx_draw() {
+    mfx.scene_draw = false;
+    bool scene = rt[0] && big_hdr(rt[0]->desc) && ds && ds->tex && vs && ((vs->fregs[224 >> 6] >> (224 & 63)) & 1);
+    if (scene) {
+        float vp_[16];   // projection (c224..227) * view (c228..231); registers are columns
+        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+            float a = 0; for (int k = 0; k < 4; k++) a += vconst[224 + k][i] * vconst[228 + j][k];
+            vp_[j * 4 + i] = a;
+        }
+        int k = 0; for (; k < mfx.nvp; k++) if (!memcmp(mfx.vp[k], vp_, 64)) break;
+        if (k < mfx.nvp) mfx.vpn[k]++; else if (mfx.nvp < 4) { memcpy(mfx.vp[mfx.nvp], vp_, 64); mfx.vpn[mfx.nvp++] = 1; }
+        mfx.depth = ds->on_alt ? ds->alt : ds->tex;
+        mfx.scene_draw = rs[D3DRS_ZWRITEENABLE] && rs[D3DRS_ZENABLE];
+        set_viewport_scaled(mfx.jx, mfx.jy);
+        return;
+    }
+    set_viewport_scaled(0, 0);
+    bool final = rt[0] && (rt[0] == backbuf || (mfx.final_tex && rt[0]->tex == mfx.final_tex));
+    if (mfx.done || !final || !mfx.depth || !mfx.nvp) return;
+    for (int i = 0; i < 16; i++) {   // the tone-mapping pass: upscale the scene target it samples
+        if (!tex[i] || tex[i]->GetType() != D3DRTYPE_TEXTURE) continue;
+        auto *x = static_cast<MTexture *>(static_cast<IDirect3DTexture9 *>(tex[i]));
+        if (!(x->usage & D3DUSAGE_RENDERTARGET) || x->format != D3DFMT_A16B16G16R16F || x->width <= 640 || x->height <= 360) continue;
+        mfx.done = true;
+        int best = 0; for (int k = 1; k < mfx.nvp; k++) if (mfx.vpn[k] > mfx.vpn[best]) best = k;
+        float inv[16]; if (!inv4(mfx.vp[best], inv)) return;
+        bool reset = mfx.reset || !mfx.have_prev;
+        MtlTex out = mtlr_mfx_upscale(x->tex, mfx.depth, x->width, x->height, mfx.jx, mfx.jy, inv, reset ? mfx.vp[best] : mfx.prev, reset);
+        if (out) { mfx.sub_in = x->tex; mfx.sub_out = out; if (trace_frame) { trace_dump(x->tex, "mfx_in"); trace_dump(out, "mfx_out"); } }
+        static int logged; if (!logged++) rt_log("[mfx] upscaling %u (%ux%u) with depth %u: %s", x->tex, x->width, x->height, mfx.depth, out ? "ok" : "failed");
+        return;
+    }
+}
+
+// the bound shaders' own def'd constants, over the API's values for this draw (D3D9 semantics); the registers the
+// last draw overlaid get the API's values back first
+void MDevice::apply_defs() {
+    for (auto &o : def_overlay) {
+        if (o.first) mtlr_set_consts(SM3_STAGE_PIXEL, o.second, pconst[o.second], 1); else mtlr_set_consts(SM3_STAGE_VERTEX, o.second, vconst[o.second], 1);
+    }
+    def_overlay.clear();
+    if (vs) for (auto &d : vs->defs) { mtlr_set_consts(SM3_STAGE_VERTEX, (int)d.reg, d.v, 1); def_overlay.push_back({0, (int)d.reg}); }
+    if (ps) for (auto &d : ps->defs) if (d.reg < 224) { mtlr_set_consts(SM3_STAGE_PIXEL, (int)d.reg, d.v, 1); def_overlay.push_back({1, (int)d.reg}); }
 }
 
 // set everything for a draw; returns the instance count, 0 to skip the draw
 int MDevice::prepare(int, bool *ffp) {
     *ffp = false;
+    if (trace_frame) trace_draw();
+    apply_defs();
     apply_targets();
-    mtlr_set_viewport((float)vp.X, (float)vp.Y, (float)vp.Width, (float)vp.Height, vp.MinZ, vp.MaxZ);
+    float tsx, tsy; target_scale(&tsx, &tsy);
+    if (mtlr_mfx_on()) mfx_draw(); else set_viewport_scaled(0, 0);
     if (rs[D3DRS_SCISSORTESTENABLE]) {
         LONG x0 = scissor.left > 0 ? scissor.left : 0, y0 = scissor.top > 0 ? scissor.top : 0;
         LONG x1 = scissor.right < (LONG)rt_w() ? scissor.right : (LONG)rt_w(), y1 = scissor.bottom < (LONG)rt_h() ? scissor.bottom : (LONG)rt_h();
         if (x1 <= x0 || y1 <= y0) return 0;
-        mtlr_set_scissor((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0));
-    } else mtlr_set_scissor(0, 0, (int)rt_w(), (int)rt_h());
+        int sx0 = (int)floorf(x0 * tsx), sy0 = (int)floorf(y0 * tsy), sx1 = (int)ceilf(x1 * tsx), sy1 = (int)ceilf(y1 * tsy);
+        mtlr_set_scissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    } else mtlr_set_scissor(0, 0, (int)ceilf(rt_w() * tsx), (int)ceilf(rt_h() * tsy));
     // blend
     MtlBlend b[4]; float bf[4];
     D3DCOLOR fc = rs[D3DRS_BLENDFACTOR];
@@ -750,6 +1077,7 @@ int MDevice::prepare(int, bool *ffp) {
     // textures and samplers: pixel stages 0..15, vertex 0..3
     for (int i = 0; i < 20; i++) {
         D3DFORMAT f = D3DFMT_UNKNOWN; MtlTex t = tex_of(tex[i], &f);
+        if (t && t == mfx.sub_in) t = mfx.sub_out;   // MetalFX output in place of the scene
         const DWORD *s = ss[i];
         MtlSampler sm = {};
         auto filt = [](DWORD v) -> uint8_t { return v >= D3DTEXF_LINEAR ? 1 : 0; };
@@ -806,6 +1134,7 @@ uint32_t fan_indices(UINT prims, const void *src, int src_bytes, uint32_t first)
 
 HRESULT MDevice::DrawPrimitive(D3DPRIMITIVETYPE t, UINT start, UINT prims) {
     bool ffp; int inst = prepare(t, &ffp); if (!inst || !prims) return S_OK;
+    if (mfx.scene_draw) mfx_object(start, prims, 0x7fffffff);
     if (t == D3DPT_TRIANGLEFAN) { mtlr_set_indices(fan_indices(prims, nullptr, 0, start), 4); mtlr_draw_indexed(3, 0, prims * 3, 0, (uint32_t)inst); }
     else mtlr_draw(prim_map(t), start, vertex_count(t, prims), (uint32_t)inst);
     if (ffp) ffp_end();
@@ -814,6 +1143,7 @@ HRESULT MDevice::DrawPrimitive(D3DPRIMITIVETYPE t, UINT start, UINT prims) {
 HRESULT MDevice::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT base, UINT, UINT, UINT start, UINT prims) {
     if (!ib) return D3DERR_INVALIDCALL;
     bool ffp; int inst = prepare(t, &ffp); if (!inst || !prims) return S_OK;
+    if (mfx.scene_draw) mfx_object(start, prims, base);
     int isz = ib->desc.Format == D3DFMT_INDEX32 ? 4 : 2;
     ib->last_use = mtlr_seq_now();
     if (t == D3DPT_TRIANGLEFAN) { mtlr_set_indices(fan_indices(prims, G2H(ib->addr + start * isz), isz, 0), 4); mtlr_draw_indexed(3, 0, prims * 3, base, (uint32_t)inst); }
@@ -830,6 +1160,7 @@ HRESULT MDevice::DrawPrimitiveUP(D3DPRIMITIVETYPE t, UINT prims, const void *dat
     // aspect ratios): rt_game_draw_up returns nonzero when it changed them
     std::vector<uint8_t> adj;
     if (rt_game_draw_up && vs && ps) {
+        note_tex0();
         adj.assign((const uint8_t *)data, (const uint8_t *)data + (size_t)n * stride);
         if (rt_game_draw_up(vs->hash, ps->hash, adj.data(), n, stride)) data = adj.data();
     }
@@ -847,6 +1178,7 @@ HRESULT MDevice::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE t, UINT minv, UINT nv, 
     bool ffp; int inst = prepare(t, &ffp); if (!inst || !n) return S_OK;
     std::vector<uint8_t> adj;   // the game may adjust a copy of the vertices (rt_game_draw_up, see DrawPrimitiveUP)
     if (rt_game_draw_up && vs && ps) {
+        note_tex0();
         adj.assign((const uint8_t *)data, (const uint8_t *)data + (size_t)(minv + nv) * stride);
         if (rt_game_draw_up(vs->hash, ps->hash, adj.data() + (size_t)minv * stride, nv, stride)) data = adj.data();
     }

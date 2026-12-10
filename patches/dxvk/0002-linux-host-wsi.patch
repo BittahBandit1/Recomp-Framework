@@ -1,0 +1,99 @@
+--- a/include/native/wsi/native_host.h
++++ b/include/native/wsi/native_host.h
+@@ -22,6 +22,10 @@
+     void  (*get_display)(uint32_t *width, uint32_t *height, uint32_t *refresh_mhz);
+     // fullscreen on/off for the window (a borderless desktop-sized window is fine)
+     int   (*set_fullscreen)(void *hwnd, int fullscreen);
++    // version 2: platforms without CAMetalLayer (Linux: the host creates the surface, e.g. with SDL3)
++    // instance extensions the host's surfaces need (NULL-terminated), and the surface for a window
++    const char *const *(*get_instance_extensions)(void);
++    int   (*create_surface)(void *hwnd, void *instance, void *pfn_get_instance_proc_addr, uint64_t *surface);
+ } DxvkHostWsiCallbacks;
+ 
+ void dxvk_host_wsi_set_callbacks(const DxvkHostWsiCallbacks *callbacks);
+--- a/meson.build
++++ b/meson.build
+@@ -161,11 +161,11 @@
+   if lib_glfw.found()
+     compiler_args += ['-DDXVK_WSI_GLFW']
+   endif
+-  if platform == 'darwin'
+-    # the embedding app provides windows and CAMetalLayers (include/native/wsi/native_host.h)
++  if platform == 'darwin' or get_option('native_host')
++    # the embedding app provides windows and surfaces (include/native/wsi/native_host.h)
+     compiler_args += ['-DDXVK_WSI_HOST']
+   endif
+-  if (platform != 'darwin' and not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
++  if (platform != 'darwin' and not get_option('native_host') and not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
+     error('SDL3, SDL2, or GLFW are required to build dxvk-native')
+   endif
+   
+@@ -183,6 +183,9 @@
+ 
+ dxvk_include_path = include_directories(dxvk_include_dirs)
+ 
++if get_option('native_host')
++  add_project_arguments('-DDXVK_WSI_HOST', language: ['c', 'cpp'])
++endif
+ add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
+ add_project_arguments(cc.get_supported_arguments(compiler_args), language: 'c')
+ add_project_link_arguments(cpp.get_supported_link_arguments(link_args), language: 'cpp')
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -7,3 +7,4 @@
+ option('native_glfw',  type : 'feature', value : 'auto', description: 'Enable GLFW WSI for DXVK Native')
+ option('native_sdl2',  type : 'feature', value : 'auto', description: 'Enable SDL2 WSI for DXVK Native')
+ option('native_sdl3',  type : 'feature', value : 'auto', description: 'Enable SDL3 WSI for DXVK Native')
++option('native_host', type : 'boolean', value : false, description: 'Host WSI: the embedding app provides windows and Vulkan surfaces')
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -1,6 +1,7 @@
+ {
+   global:
+     Direct3DCreate9;
++    dxvk_host_wsi_set_callbacks;
+     Direct3DCreate9Ex;
+     D3DPERF_BeginEvent;
+     D3DPERF_EndEvent;
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -58,6 +58,9 @@
+ if platform != 'windows' and platform != 'darwin'   # ld64 has no --version-script
+   d3d9_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d9.sym') ]
+   d3d9_link_depends += files('d3d9.sym')
++  if get_option('native_host')
++    d3d9_ld_args    += [ '-Wl,--undefined=dxvk_host_wsi_set_callbacks' ]   # in libwsi.a, exported for the host app
++  endif
+ endif
+ 
+ d3d9_dll = shared_library(dxvk_name_prefix+'d3d9', d3d9_src, glsl_generator.process(d3d9_shaders), d3d9_res,
+--- a/src/wsi/host/wsi_platform_host.cpp
++++ b/src/wsi/host/wsi_platform_host.cpp
+@@ -36,6 +36,11 @@
+     }
+   public:
+     std::vector<const char *> getInstanceExtensions() {
++      if (g_cb.version >= 2 && g_cb.get_instance_extensions) {
++        std::vector<const char *> r;
++        for (const char *const *e = g_cb.get_instance_extensions(); e && *e; e++) r.push_back(*e);
++        return r;
++      }
+       return { VK_KHR_SURFACE_EXTENSION_NAME, "VK_EXT_metal_surface" };
+     }
+ 
+@@ -112,6 +117,15 @@
+     void updateFullscreenWindow(HMONITOR, HWND, bool) { }
+ 
+     VkResult createSurface(HWND hWindow, PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr, VkInstance instance, VkSurfaceKHR* pSurface) {
++      if (g_cb.version >= 2 && g_cb.create_surface) {
++        uint64_t s = 0;
++        if (!g_cb.create_surface(hWindow, (void*)instance, (void*)pfnVkGetInstanceProcAddr, &s)) {
++          Logger::err("Host WSI: the host could not create a surface");
++          return VK_ERROR_INITIALIZATION_FAILED;
++        }
++        *pSurface = VkSurfaceKHR(s);
++        return VK_SUCCESS;
++      }
+       void* layer = g_cb.get_metal_layer ? g_cb.get_metal_layer(hWindow) : nullptr;
+       if (!layer) {
+         Logger::err("Host WSI: no CAMetalLayer for the window");

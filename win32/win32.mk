@@ -23,10 +23,31 @@ NATIVE    ?=
 PATCHES   ?=
 W32       = $(FW)/win32
 
+# PLATFORM=ios: an iPhone/iPad build (iPhoneOS SDK; UIKit front end uikit32.m; the guest window placed at run time)
+PLATFORM  ?= macos
+# PLATFORM=iossim: the same for the iOS Simulator (testing on the Mac)
+ifneq ($(filter ios iossim,$(PLATFORM)),)
+IOS_SDK_NAME = $(if $(filter iossim,$(PLATFORM)),iphonesimulator,iphoneos)
+IOS_SDK   := $(shell xcrun --sdk $(IOS_SDK_NAME) --show-sdk-path)
+IOS_MIN   ?= 17.0
+MINFLAG    = $(if $(filter iossim,$(PLATFORM)),-mios-simulator-version-min,-miphoneos-version-min)=$(IOS_MIN)
+ARCH       = -arch arm64 -isysroot $(IOS_SDK)
+CC         = xcrun -sdk $(IOS_SDK_NAME) clang
+PLAT_CXX   = xcrun -sdk $(IOS_SDK_NAME) clang++
+PLAT_DEFS  = -DRT_GUEST_BASE_DYNAMIC
+W32_RT_M   = uikit32.m mtl_render.m
+FRAMEWORKS = -framework CoreFoundation -framework Foundation -framework UIKit -framework QuartzCore -framework Metal $(if $(filter iossim,$(PLATFORM)),,-framework MetalFX) -framework MetalKit \
+             -framework AudioToolbox -framework AVFoundation -framework GameController -framework CoreHaptics
+else
+MINFLAG    = -mmacosx-version-min=$(MACOS_MIN)
+PLAT_CXX   = clang++
+PLAT_DEFS  =
+endif
+
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-parentheses-equality
 W32_INC    = -I$(W32)/runtime
-CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
-GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
+CFLAGS    ?= -O1 -g $(ARCH) $(MINFLAG) $(PLAT_DEFS) $(WARN) $(W32_INC)
+GEN_CFLAGS ?= -O2 -g $(ARCH) $(MINFLAG) $(PLAT_DEFS) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
 TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(STARTS),--starts $(STARTS))
@@ -71,7 +92,7 @@ RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/
 RT_OBJ  += $(BUILD)/w32/gamepad.o
 $(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
 	@mkdir -p $(dir $@)
-	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
+	$(CC) -O1 -g $(ARCH) $(MINFLAG) -fobjc-arc -I$(FW)/runtime -c $< -o $@
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(GAME_SRC))
 $(BUILD)/w32/%.o: $(W32)/runtime/%.c $(W32_HDR)
 	@mkdir -p $(dir $@)
@@ -87,15 +108,15 @@ $(BUILD)/w32/%.o: $(W32)/runtime/%.m $(W32_HDR)
 # stays in .m files)
 $(BUILD)/w32/%.o: $(W32)/runtime/%.cpp $(W32_HDR)
 	@mkdir -p $(dir $@)
-	clang++ -std=c++17 -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC) $(DXVK_INC) -c $< -o $@
+	$(PLAT_CXX) -std=c++17 -O1 -g $(ARCH) $(MINFLAG) $(PLAT_DEFS) $(WARN) $(W32_INC) $(DXVK_INC) -c $< -o $@
 $(BUILD)/game/%.o: %.c $(W32_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit \
+FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalFX -framework MetalKit \
               -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
+	$(CC) $(ARCH) $(MINFLAG) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

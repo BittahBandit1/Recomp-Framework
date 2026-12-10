@@ -94,6 +94,7 @@ static uint32_t create_window(CPU *c, int wide) {
     rt_log("[user32] CreateWindow \"%s\" class %s %dx%d -> 0x%x", t, cname, w->w, w->h, h);
     if (!(style & 0x40000000u)) {   // top-level (not WS_CHILD)
         extern uint64_t rt_last_surface_hwnd;
+        if (rt_game.window_title) { snprintf(t, sizeof t, "%s", rt_game.window_title); snprintf(w->title, sizeof w->title, "%s", t); }
         w->layer = rt_cocoa_create_window(h, t, w->w, w->h);
         rt_last_surface_hwnd = h;
     }
@@ -222,6 +223,24 @@ int rt_resolution_override(int *w, int *h) {
     }
     if (!rw) return 0;
     *w = rw; *h = rh; return 1;
+}
+// RT_RENDER_SCALE=<f> / display.cfg "render_scale=": the 3D scene's internal resolution as a fraction of the
+// window (the post pass upscales into the full-size backbuffer, so the UI/HUD stays at native resolution)
+float rt_render_scale(void) {
+    static float sc = -2;
+    if (sc == -2) {
+        char buf[64] = ""; const char *v = getenv("RT_RENDER_SCALE");
+        if (!v) {
+            char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+            FILE *f = fopen(p, "r");
+            if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (!strncmp(line, "render_scale=", 13)) { snprintf(buf, sizeof buf, "%s", line + 13); buf[strcspn(buf, "\r\n")] = 0; } fclose(f); }
+            if (buf[0]) v = buf;
+        }
+        sc = v ? (float)atof(v) : 1.0f;
+        if (sc < 0.25f || sc > 4.0f) sc = 1.0f;
+        if (sc != 1.0f) rt_log("[display] render scale %.2f (3D only, UI stays native)", sc);
+    }
+    return sc;
 }
 SHIM(user32_SetWindowPos, 7) {
     Wnd *w = wget(ARG(0)); if (!w) return 0;

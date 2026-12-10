@@ -85,6 +85,7 @@ typedef struct {
     const char *image;       // the executable image to load, e.g. a DRM-free copy made at build time ("orig.exe"):
                              // found in the app's Resources, next to the binary, or one folder up (dev builds)
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
+    const char *window_title; // title for the game's top-level windows instead of the one the game asks for (optional)
 } RtGame32;
 extern RtGame32 rt_game;
 

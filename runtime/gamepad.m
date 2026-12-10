@@ -58,13 +58,22 @@ static void release(GCController *gc) {
         pads[i] = (Pad){ 0 };
         rt_log("[gamepad] player %d disconnected\n", i + 1);
     }
+    if (!pads[0].gc)   // player 1 left: the next controller takes its place (single-player games read only player 1;
+        for (int i = 1; i < 4; i++) if (pads[i].gc) {   // on iPad the on-screen controller hands over to a real one)
+            pads[0] = pads[i]; pads[i] = (Pad){ 0 };
+            pads[0].gc.playerIndex = GCControllerPlayerIndex1;
+            rt_log("[gamepad] player %d is now player 1\n", i + 1);
+            break;
+        }
     pthread_mutex_unlock(&pmu);
     device_change();
 }
 static void init(void) {
     dispatch_block_t setup = ^{
         // keep reading controllers while another app is in front (the game polls; macOS would drop input)
+#if TARGET_OS_OSX
         GCController.shouldMonitorBackgroundEvents = YES;
+#endif
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:GCControllerDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { assign(n.object); }];
         [nc addObserverForName:GCControllerDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { release(n.object); }];

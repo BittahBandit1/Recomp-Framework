@@ -10,8 +10,13 @@
 #include <fnmatch.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
 #include <sys/mount.h>
-#include <mach/mach_time.h>
+#else
+#include <sys/vfs.h>
+#define st_birthtime st_ctime
+#endif
+#include "mach_compat.h"
 
 #define ERROR_FILE_NOT_FOUND 2
 #define ERROR_PATH_NOT_FOUND 3

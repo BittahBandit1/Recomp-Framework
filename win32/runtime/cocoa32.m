@@ -387,6 +387,65 @@ static void autokeys_schedule(const char *e) {
     return NSTerminateCancel;
 }
 // Display menu: resolution / aspect ratio, saved to <data dir>/display.cfg and used from the next launch
+static void display_cfg_set(const char *key, const char *val) {   // replace one key in <data>/display.cfg, keep the rest
+    extern char rt_data_dir[1024];
+    char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+    char keep[4096] = ""; size_t kl = strlen(key);
+    FILE *f = fopen(p, "r");
+    if (f) { char line[256]; while (fgets(line, sizeof line, f)) if (strncmp(line, key, kl) || line[kl] != '=') strncat(keep, line, sizeof keep - strlen(keep) - 1); fclose(f); }
+    f = fopen(p, "w");
+    if (f) { fputs(keep, f); fprintf(f, "%s=%s\n", key, val); fclose(f); }
+}
+static char *display_cfg_get(const char *key, char *out, size_t n) {   // one value, "" when unset
+    extern char rt_data_dir[1024];
+    out[0] = 0;
+    char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+    size_t kl = strlen(key);
+    FILE *f = fopen(p, "r");
+    if (f) { char line[256]; while (fgets(line, sizeof line, f)) if (!strncmp(line, key, kl) && line[kl] == '=') { snprintf(out, n, "%s", line + kl + 1); out[strcspn(out, "\r\n")] = 0; } fclose(f); }
+    return out;
+}
+- (void)pickRenderScale:(NSMenuItem *)it {
+    display_cfg_set("render_scale", [it.representedObject UTF8String]);
+    for (NSMenuItem *x in it.menu.itemArray) x.state = (x == it) ? NSControlStateValueOn : NSControlStateValueOff;
+    // the 3D scene's render target is sized when the game creates it, so this takes effect at the next launch
+    rt_log("[display] render scale %s (applies at next launch)", [it.representedObject UTF8String]);
+    NSAlert *a = [NSAlert new]; a.messageText = @"Render Scale saved";
+    a.informativeText = @"The 3D scene renders at this fraction of the window from the next launch. The UI and text stay at native resolution.";
+    [a runModal];
+}
+- (void)pickFPS:(NSMenuItem *)it {
+    extern void mtlr_set_pace(double hz);
+    double hz = [it.representedObject doubleValue];
+    mtlr_set_pace(hz);
+    char v[32]; snprintf(v, sizeof v, "%g", hz); display_cfg_set("fps", v);
+    for (NSMenuItem *x in it.menu.itemArray) x.state = (x == it) ? NSControlStateValueOn : NSControlStateValueOff;
+    rt_log("[display] frame cap %g Hz%s", hz, hz == 0 ? " (uncapped)" : "");
+}
+- (void)toggleFXAA:(NSMenuItem *)it {
+    extern char rt_data_dir[1024];
+    extern void mtlr_set_fxaa(int on);
+    extern int mtlr_fxaa_on(void);
+    int on = !mtlr_fxaa_on();
+    mtlr_set_fxaa(on);
+    it.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir);
+    char keep[4096] = ""; FILE *f = fopen(p, "r");
+    if (f) { char line[256]; while (fgets(line, sizeof line, f)) if (strncmp(line, "fxaa=", 5)) strncat(keep, line, sizeof keep - strlen(keep) - 1); fclose(f); }
+    f = fopen(p, "w");
+    if (f) { fputs(keep, f); fprintf(f, "fxaa=%d\n", on); fclose(f); }
+    rt_log("[display] FXAA %s", on ? "on" : "off");
+}
+- (void)pickAA:(NSMenuItem *)it {   // Anti-aliasing: off / fxaa / metalfx (MetalFX temporal: jittered scene + MetalFX)
+    extern void mtlr_set_fxaa(int on); extern void mtlr_set_mfx(int on); extern void mtlr_set_msaa(int n);
+    const char *v = [it.representedObject UTF8String];
+    mtlr_set_fxaa(!strcmp(v, "fxaa")); mtlr_set_mfx(!strcmp(v, "metalfx"));
+    mtlr_set_msaa(!strncmp(v, "msaa", 4) ? atoi(v + 4) : 1);
+    display_cfg_set("aa", v);
+    display_cfg_set("fxaa", !strcmp(v, "fxaa") ? "1" : "0");   // older builds read this one
+    for (NSMenuItem *x in it.menu.itemArray) x.state = (x == it) ? NSControlStateValueOn : NSControlStateValueOff;
+    rt_log("[display] anti-aliasing %s", v);
+}
 - (void)pickResolution:(NSMenuItem *)it {
     extern char rt_data_dir[1024];
     NSString *val = it.representedObject;
@@ -443,6 +502,63 @@ static NSMenu *display_menu(id target) {
             NSString *v = [NSString stringWithFormat:@"%dx%d", groups[g].r[i][0], groups[g].r[i][1]];
             NSMenuItem *it = add(sub, [NSString stringWithFormat:@"%d × %d", groups[g].r[i][0], groups[g].r[i][1]], v);
             if (it.state == NSControlStateValueOn) gi.state = NSControlStateValueOn;
+        }
+    }
+    [m addItem:NSMenuItem.separatorItem];
+    {   // Frame Cap: the Metal present pacing (the game itself keeps running at its own rate)
+        char cur[32]; display_cfg_get("fps", cur, sizeof cur);
+        NSMenuItem *fi = [m addItemWithTitle:@"Frame Cap" action:nil keyEquivalent:@""];
+        NSMenu *fs = [[NSMenu alloc] initWithTitle:@"Frame Cap"]; fi.submenu = fs;
+        static const struct { const char *n, *v; } fps[] = {{"30 Hz", "30"}, {"60 Hz", "60"}, {"120 Hz", "120"}, {"Unlimited", "0"}};
+        for (int i = 0; i < 4; i++) {
+            NSMenuItem *it = [fs addItemWithTitle:@(fps[i].n) action:@selector(pickFPS:) keyEquivalent:@""];
+            it.target = target; it.representedObject = @(atof(fps[i].v));
+            if (!strcmp(cur, fps[i].v)) it.state = NSControlStateValueOn;
+        }
+    }
+    {   // Render Scale (3D only): the HDR scene target shrinks, the post upscales, the UI stays native
+        char cur[32]; display_cfg_get("render_scale", cur, sizeof cur);
+        NSMenuItem *ri = [m addItemWithTitle:@"Render Scale (3D only)" action:nil keyEquivalent:@""];
+        NSMenu *rs = [[NSMenu alloc] initWithTitle:@"Render Scale"]; ri.submenu = rs;
+        static const struct { const char *n, *v; } sc[] = {{"50% (fastest)", "0.5"}, {"67%", "0.67"}, {"75%", "0.75"}, {"100% (native)", "1.0"}, {"150% (SSAA)", "1.5"}, {"200% (SSAA)", "2.0"}};
+        for (int i = 0; i < 6; i++) {
+            NSMenuItem *it = [rs addItemWithTitle:@(sc[i].n) action:@selector(pickRenderScale:) keyEquivalent:@""];
+            it.target = target; it.representedObject = @(sc[i].v);
+            if (!strcmp(cur, sc[i].v) || (!cur[0] && !strcmp(sc[i].v, "1.0"))) it.state = NSControlStateValueOn;
+        }
+    }
+    {
+        extern void mtlr_set_fxaa(int on);
+        // read the saved choice once, so the first frame already matches it
+        char fx[16] = ""; { char p[1200]; snprintf(p, sizeof p, "%s/display.cfg", rt_data_dir); FILE *f = fopen(p, "r");
+            if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (!strncmp(line, "fxaa=", 5)) { snprintf(fx, sizeof fx, "%s", line + 5); fx[strcspn(fx, "\r\n")] = 0; } fclose(f); } }
+        int on = fx[0] && (atoi(fx) > 0 || !strcmp(fx, "on"));
+        char aa[16]; display_cfg_get("aa", aa, sizeof aa);
+        if (!aa[0]) snprintf(aa, sizeof aa, "%s", on ? "fxaa" : "off");   // from the older FXAA toggle
+        extern void mtlr_set_mfx(int on); extern int mtlr_mfx_supported(void);
+        int mfx_ok = mtlr_mfx_supported();
+        if (!strcmp(aa, "metalfx") && !mfx_ok) snprintf(aa, sizeof aa, "off");
+        extern void mtlr_set_msaa(int n); extern int mtlr_msaa_supported(int n);
+        if (!strncmp(aa, "msaa", 4) && !mtlr_msaa_supported(atoi(aa + 4))) snprintf(aa, sizeof aa, "off");
+        mtlr_set_fxaa(!strcmp(aa, "fxaa"));
+        if (!strcmp(aa, "metalfx")) mtlr_set_mfx(1);
+        if (!strncmp(aa, "msaa", 4)) mtlr_set_msaa(atoi(aa + 4));
+        {   // the saved frame cap, so the first frames already honour it
+            extern void mtlr_set_pace(double hz);
+            char fv[32]; display_cfg_get("fps", fv, sizeof fv);
+            if (fv[0]) mtlr_set_pace(atof(fv));
+        }
+        NSMenuItem *ai = [m addItemWithTitle:@"Anti-aliasing" action:nil keyEquivalent:@""];
+        NSMenu *as = [[NSMenu alloc] initWithTitle:@"Anti-aliasing"]; ai.submenu = as;
+        static const struct { const char *n, *v; int ms; } aas[] = {{"Off", "off", 0}, {"FXAA", "fxaa", 0},
+            {"MSAA 2x", "msaa2", 2}, {"MSAA 4x", "msaa4", 4}, {"MSAA 8x", "msaa8", 8},
+            {"MetalFX Temporal (sharpest; upscales when Render Scale is below 100%)", "metalfx", 0}};
+        for (int i = 0; i < 6; i++) {
+            NSMenuItem *it = [as addItemWithTitle:@(aas[i].n) action:@selector(pickAA:) keyEquivalent:@""];
+            it.target = target; it.representedObject = @(aas[i].v);
+            if (!strcmp(aa, aas[i].v)) it.state = NSControlStateValueOn;
+            if (aas[i].ms && !mtlr_msaa_supported(aas[i].ms)) { it.action = nil; it.title = [NSString stringWithFormat:@"MSAA %dx (not supported on this GPU)", aas[i].ms]; }
+            if (!strcmp(aas[i].v, "metalfx") && !mfx_ok) { it.action = nil; it.title = @"MetalFX Temporal (not supported on this Mac)"; }
         }
     }
     return m;
