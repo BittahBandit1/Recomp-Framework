@@ -839,6 +839,7 @@ void mtlr_set_consts(int stage, int first, const float *v, int count) {
 }
 void mtlr_set_alpha_test(int func, int ref) { st.alpha_func = func; st.alpha_ref = ref; }
 void mtlr_set_stream(int i, uint32_t a, uint32_t stride, uint32_t rate) { st.streams[i] = (Stream){a, stride, rate}; }
+void mtlr_guest_written(uint32_t a, uint32_t n) { (void)a; (void)n; }   // Metal reads the guest window itself
 void mtlr_set_indices(uint32_t a, int bytes) { st.index_addr = a; st.index_bytes = bytes; }
 void mtlr_set_shaders(uint32_t vs, uint32_t ps, uint32_t layout) { st.vs = vs; st.ps = ps; st.layout = layout; }
 

@@ -273,7 +273,7 @@ void gamepad_battery(int user, uint8_t *type, uint8_t *level) {
 
 // ---------------- Vulkan surfaces for DXVK (the d3d9 bridge's host WSI) ----------------
 const char *const *rt_sdl_vulkan_extensions(void) {
-    Uint32 n = 0; const char *const *e = SDL_Vulkan_GetInstanceExtensions(&n);
+    Uint32 n = 0; const char *const *e = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_Vulkan_GetInstanceExtensions(&n) : NULL;   // (crashes before SDL_Init)
     static const char *list[16];
     for (Uint32 i = 0; i < n && i < 15; i++) list[i] = e[i];
     list[n < 15 ? n : 15] = NULL;
@@ -285,6 +285,13 @@ int rt_sdl_vulkan_surface(void *win, void *instance, uint64_t *surface) {
     *surface = (uint64_t)s;
     return 1;
 }
+
+// ---------------- Vulkan for the native renderer (vk_render.c) ----------------
+void *rt_sdl_window_of(uint32_t hwnd) {
+    SDL_LockMutex(wmu); SDL_Window *w = win_of(hwnd); SDL_UnlockMutex(wmu);
+    return w;
+}
+void *rt_sdl_vk_loader(void) { return (void *)SDL_Vulkan_GetVkGetInstanceProcAddr(); }
 
 // ---------------- scripted input, for test runs ----------------
 // RT_AUTOKEYS="<seconds>:<key>[/<ms>],..." from launch, and RT_KEYS_FILE=<path> (whenever the file appears, its
@@ -350,6 +357,10 @@ void rt_cocoa_run(void (*fn)(void)) {
     SDL_SetHint(SDL_HINT_APP_NAME, rt_game.name ? rt_game.name : "Game");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) rt_fatal("SDL_Init: %s", SDL_GetError());
     if (!SDL_Vulkan_LoadLibrary(NULL)) rt_log("[sdl] SDL_Vulkan_LoadLibrary: %s", SDL_GetError());
     wmu = SDL_CreateMutex(); pmu = SDL_CreateMutex(); amu = SDL_CreateMutex();

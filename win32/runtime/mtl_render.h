@@ -82,6 +82,9 @@ void mtlr_set_consts_b(int stage, uint32_t bits);                        // bool
 void mtlr_set_alpha_test(int func, int ref);                              // MTLCompareFunction (Always = off), 0..255
 void mtlr_set_stream(int i, uint32_t guest_addr, uint32_t stride, uint32_t instance_rate);   // rate 0 = per vertex
 void mtlr_set_indices(uint32_t guest_addr, int bytes_per_index);
+// guest memory the GPU reads by address was (or is about to be) written: buffer locks, UP-draw data. Renderers that keep
+// copies of guest geometry (vk_render.c) drop theirs; Metal reads the guest window directly and ignores it.
+void mtlr_guest_written(uint32_t guest_addr, uint32_t bytes);
 
 // ---- work ----
 // prim: MTLPrimitiveType (0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip); D3D fans must be converted

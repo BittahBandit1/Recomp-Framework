@@ -120,6 +120,7 @@ struct Ring {
         seq[chunk] = mtlr_seq_now();
         uint32_t a = base + chunk * CHUNK + pos; pos += n;
         memcpy(G2H(a), p, n);
+        mtlr_guest_written(a, n);
         return a;
     }
 } g_ring;
@@ -268,7 +269,7 @@ extern "C" int rt_game_draw_up(uint32_t vs, uint32_t ps, void *verts, unsigned n
 extern "C" { void *rt_draw_tex0; unsigned rt_draw_tex0_w, rt_draw_tex0_h; const float *rt_draw_vconst; int rt_draw_vp[4]; }   // texture 0 of the draw rt_game_draw_up sees
 // ---------------- vertex / index buffers ----------------
 template <class Iface, class Desc> struct MBuffer : Unk<Iface> {
-    MDevice *dev; uint32_t addr = 0, size = 0; Desc desc = {}; uint64_t last_use = 0;
+    MDevice *dev; uint32_t addr = 0, size = 0; Desc desc = {}; uint64_t last_use = 0; uint32_t lock_off = 0, lock_n = 0;
     ~MBuffer() { if (addr) free_after_gpu(addr, last_use); }
     HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **d) override { if (!d) return D3DERR_INVALIDCALL; *d = dev_iface(dev); (*d)->AddRef(); return S_OK; }
     DWORD STDMETHODCALLTYPE SetPriority(DWORD) override { return 0; }
@@ -276,6 +277,7 @@ template <class Iface, class Desc> struct MBuffer : Unk<Iface> {
     void STDMETHODCALLTYPE PreLoad() override {}
     HRESULT STDMETHODCALLTYPE Lock(UINT off, UINT n, void **out, DWORD flags) override {
         if (!out) return D3DERR_INVALIDCALL;
+        uint32_t prev_addr = addr;
         if (off > size) off = size;
         if (flags & D3DLOCK_DISCARD) {
             if (last_use && !mtlr_fence_done(last_use)) {   // the GPU may still read it: rename
@@ -294,9 +296,14 @@ template <class Iface, class Desc> struct MBuffer : Unk<Iface> {
             } else mtlr_wait_seq(last_use);
         }
         *out = G2H(addr + off);
+        if (addr != prev_addr) mtlr_guest_written(addr, size);   // renamed: all of it is new
+        if (!(flags & D3DLOCK_READONLY)) {   // (renderers that copy guest geometry: it changes now, and again at Unlock)
+            lock_off = off; lock_n = n && off + n <= size ? n : size - off;
+            mtlr_guest_written(addr + lock_off, lock_n);
+        } else lock_n = 0;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Unlock() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Unlock() override { if (lock_n) mtlr_guest_written(addr + lock_off, lock_n); lock_n = 0; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetDesc(Desc *d) override { if (!d) return D3DERR_INVALIDCALL; *d = desc; return S_OK; }
 };
 struct MVB : MBuffer<Stub_IDirect3DVertexBuffer9, D3DVERTEXBUFFER_DESC> { D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_VERTEXBUFFER; } };

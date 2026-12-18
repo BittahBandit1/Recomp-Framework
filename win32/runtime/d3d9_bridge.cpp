@@ -776,7 +776,7 @@ PFN_Create9 load_backend() {
     if (setcb) {
         static DxvkHostWsiCallbacks cb = {};
         cb.version = 1; cb.get_window_size = wsi_size; cb.get_metal_layer = wsi_layer; cb.is_window = wsi_is_window; cb.get_display = wsi_display; cb.set_fullscreen = wsi_fullscreen;
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ANDROID__)   // (Android: the native Vulkan renderer, never DXVK)
         cb.version = 2; cb.get_instance_extensions = wsi_extensions; cb.create_surface = wsi_surface;
 #endif
         setcb(&cb);

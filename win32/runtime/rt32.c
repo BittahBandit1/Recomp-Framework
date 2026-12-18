@@ -9,7 +9,12 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
+#if defined(__ANDROID__) && __ANDROID_API__ < 33
+#include <dlfcn.h>
+#include <ucontext.h>
+#else
 #include <execinfo.h>
+#endif
 
 int rt_verbose;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -502,7 +507,17 @@ static void crash_handler(int sig, siginfo_t *si, void *uc) {
     if (fa >= GUEST_BASE && fa < GUEST_BASE + (1ull << 32)) fprintf(stderr, " (guest 0x%x)", (uint32_t)(fa - GUEST_BASE));
     fprintf(stderr, "\n");
     if (c) guest_backtrace(c);
+#if defined(__ANDROID__) && __ANDROID_API__ < 33
+    {   // no backtrace() before Android 13: the host pc and lr here, the full stack in logcat (debuggerd's tombstone)
+        ucontext_t *u = uc; Dl_info di = {0}, dl = {0};
+        void *pc = (void *)u->uc_mcontext.pc, *lr = (void *)u->uc_mcontext.regs[30];
+        dladdr(pc, &di); dladdr(lr, &dl);
+        fprintf(stderr, "[rt] host pc %p %s+0x%lx, lr %p %s+0x%lx\n", pc, di.dli_sname ? di.dli_sname : "?", (unsigned long)((char *)pc - (char *)di.dli_saddr),
+                lr, dl.dli_sname ? dl.dli_sname : "?", (unsigned long)((char *)lr - (char *)dl.dli_saddr));
+    }
+#else
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
+#endif
     signal(sig, SIG_DFL);
     raise(sig);
 }

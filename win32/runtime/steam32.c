@@ -122,8 +122,28 @@ typedef uint64_t (*Impl)(CPU *c, Call *call);
 
 static uint64_t ret1(CPU *c, Call *call) { return 1; }
 static uint64_t u_BLoggedOn(CPU *c, Call *call) { return S.online ? (uint64_t)(S.BLoggedOn(S.user) != 0) : 1; }
+// Offline (no Steam client): the account that owns the newest non-empty <SteamID64>.sdat-style save in the game
+// folder (games that name saves by Steam ID load them only for that ID), else an anonymous individual account
+#include <dirent.h>
+static uint64_t offline_steam_id(void) {
+    static uint64_t id; if (id) return id;
+    id = 0x0110000100000001ull;
+    DIR *d = opendir(rt_game_dir[0] ? rt_game_dir : "."); if (!d) return id;
+    time_t best = 0; struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *n = e->d_name; size_t l = strlen(n), k = 0;
+        while (k < l && n[k] >= '0' && n[k] <= '9') k++;
+        if (k != 17 || strncmp(n, "7656", 4) || n[k] != '.') continue;
+        char p[1300]; snprintf(p, sizeof p, "%s/%s", rt_game_dir[0] ? rt_game_dir : ".", n);
+        struct stat st; if (stat(p, &st) || st.st_size == 0 || st.st_mtime < best) continue;
+        best = st.st_mtime; id = strtoull(n, NULL, 10);
+    }
+    closedir(d);
+    rt_log("[steam] offline: Steam ID %llu", (unsigned long long)id);
+    return id;
+}
 static uint64_t u_GetSteamID(CPU *c, Call *call) {
-    uint64_t id = S.online ? S.GetSteamID(S.user) : 0x01100001147b02ffull;   // offline: use the user's Steam account id (matches their .sdat save)
+    uint64_t id = S.online ? S.GetSteamID(S.user) : offline_steam_id();
     wr64(call->sret, id);
     return call->sret;
 }
